@@ -28,6 +28,8 @@
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.11.1" />
     <PackageReference Include="MSTest.TestAdapter" Version="3.6.1" />
     <PackageReference Include="MSTest.TestFramework" Version="3.6.1" />
+    <!-- the imaging implementation under test; see Linked/ImageSharpImageProcessor.cs -->
+    <PackageReference Include="SixLabors.ImageSharp" Version="2.1.13" />
   </ItemGroup>
 
   <!-- Whole History Rating: the Bayesian core, free of Entity Framework -->
@@ -43,10 +45,24 @@
     <Compile Include="..\Zero-K.info\AppCode\GalaxyMapGeometry.cs" Link="Linked\GalaxyMapGeometry.cs" />
   </ItemGroup>
 
+  <!-- Diagrams vector math. Uses System.Drawing.Point, which lives in
+       System.Drawing.Primitives and is part of the .NET 9 shared framework - unlike the
+       imaging types in System.Drawing.Common. Linking it here proves that. -->
+  <ItemGroup>
+    <Compile Include="..\Shared\PlasmaShared\Diagrams\Vector.cs" Link="Linked\Vector.cs" />
+  </ItemGroup>
+
+  <!-- Image target sizing. Pure arithmetic, no System.Drawing.Common. -->
+  <ItemGroup>
+    <Compile Include="..\Shared\PlasmaShared\Imaging\ImageSizing.cs" Link="Linked\ImageSizing.cs" />
+    <Compile Include="..\Shared\PlasmaShared\Imaging\IImageProcessor.cs" Link="Linked\IImageProcessor.cs" />
+    <Compile Include="..\Shared\PlasmaShared\Imaging\ImageSharpImageProcessor.cs" Link="Linked\ImageSharpImageProcessor.cs" />
+  </ItemGroup>
+
   <!-- support types the above need -->
   <ItemGroup>
     <Compile Include="..\Shared\PlasmaShared\ISpringieService\RatingCategory.cs" Link="Linked\RatingCategory.cs" />
-    <Compile Include="..\Shared\PlasmaShared\GlobalConst.Rating.cs"                Link="Linked\GlobalConst.Rating.cs" />
+    <Compile Include="..\Shared\PlasmaShared\GlobalConst.Portable.cs"                Link="Linked\GlobalConst.Portable.cs" />
     <Compile Include="..\Shared\PlasmaShared\ModeType.cs"                          Link="Linked\ModeType.cs" />
     <Compile Include="..\Shared\PlasmaShared\Utils.Enumerable.cs"                  Link="Linked\Utils.Enumerable.cs" />
   </ItemGroup>
