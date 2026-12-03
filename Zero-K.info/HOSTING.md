@@ -162,16 +162,74 @@ in `Global.asax.cs`, which the narrowed type found immediately.
 
 What this does **not** mean is that the server can move out today. Still in the way:
 
-- **No transport.** Every member is satisfied by a method call in this process. Someone
-  has to choose one and write the remote implementation; the interface only guarantees
-  that each member *could* be served by one.
-- **`ReportUser(ZkDataContext db, ...)`** takes the caller's live DbContext, so it needs
-  the caller's transaction. It is crossable only in the sense that the remote version is
-  a different method - "report user X", with the server opening its own context.
-- **`AddPlanetWarsAttackOption(Planet, int)`** passes an EF entity. That works because
-  `ZkData` is shared, not because passing entities between processes is a good idea.
-- **`RedeemSessionToken`** is a bearer credential exchange. Whatever carries it has to be
-  as trusted as the token table is.
+- ~~Deployment.~~ **Configurable.** Setting the `LobbyApiUrl` MiscVar is the entire switch:
+  unset - every deployment that has not been changed on purpose - and the website starts the
+  lobby server in its own process exactly as before. Set, and it starts none and talks to
+  `LobbyApiUrl` with `LobbyApiSecret`. A URL without a secret **refuses to start** rather
+  than falling back, because falling back means two lobby servers against one database.
+  `ZkLobbyServer.Standalone` is the other end.
+- ~~The reverse dependency.~~ **Moved.** The event feed's formatting is now
+  `ZkData/ZkHtmlFormat.cs` and `ZkData/PlanetwarsEventFormatter.cs`, one implementation that
+  both halves call. It used to be two near-verbatim copies - the website's and the port's -
+  with the event creator as a third caller that only the website could satisfy. A standalone
+  server writes PlanetWars events now.
+- ~~No transport.~~ **Written.** `ZkLobbyServer/Api/` holds an HTTP+JSON host
+  (`LobbyApiHost`) and client (`RemoteLobbyServerApi`); `Tests.Database` drives all 40
+  members over real loopback HTTP and checks the arguments and results arrive intact.
+  HTTP because both halves are .NET Framework 4.8 today, which rules out grpc-dotnet, and
+  because HttpListener and HttpClient are unchanged on .NET 9 - the transport does not have
+  to be rewritten by the port going on around it.
+
+  **It is not wired up.** Nothing constructs a `RemoteLobbyServerApi`; `Global.LobbyApi` is
+  still the in-process one. Choosing between them is deployment configuration, and it is
+  not worth adding before the item below is answered.
+- **The shared statics: mostly answered.** `RatingSystems.Init()` is split. A process that
+  only READS ratings calls `RatingSystems.CreateRatingSystems()`, which creates the systems
+  and computes nothing; each one then serves `GetPlayerRating` out of the `AccountRatings`
+  table, which is the rating of record. That covers `Account.GetRating` (15 sites),
+  `GetPlayerRating`, `GetTopPlayers` and the PlanetWars faction stats - the website reads
+  ratings with no lobby server, and `ZeroKWeb.Host` runs that way so it stays true.
+
+  The five that have no database behind them are now `ILobbyServerApi` members:
+  `GetPlayerRatingHistory`, `GetInternalRating` and `GetMapRanking` as queries,
+  `ForceRatingsUpdate` and `ResetPlanetwarsRatings` as commands. **The website no longer
+  names `RatingSystems` or `MapRatings` for anything the database cannot answer.**
+
+  The interface is 45 members, 45 crossable, and the transport test drives all of them.
+- ~~Six members pass EF entities.~~ **Done.** All 40 members now take primitives and
+  protocol DTOs only; the six that took `Account`, `Clan`, `Planet` or the caller's
+  `ZkDataContext` take ids, and the server loads what it needs from its own context.
+  `ZkLobbyServer/seam-inventory.txt` is **generated** and checked on every pull request:
+
+      dotnet run --project ZkData.Core -- seam --update
+
+  It walks each member's types transitively, so a DTO holding an entity two levels down is
+  caught too - which reading signatures does not do, and which is how the list came to say
+  six when an earlier hand-written version of this section said two.
+- ~~`RedeemSessionToken` is a bearer credential exchange.~~ **Handled, on the wire.** The
+  transport refuses plaintext off loopback - the shared secret and the sign-on token both
+  cross it - so it needs `https` unless both ends are on the machine. A private segment
+  without a certificate is still deployable by setting the
+  `LobbyApiAllowInsecureTransport` MiscVar, which has to be said rather than fallen into.
+  The token itself now comes from a cryptographic generator rather than `Guid.NewGuid()`.
+
+  **It expires**, 24 hours after issue by default, configurable with the
+  `LobbySessionTokenLifetimeHours` MiscVar. The client is handed its token once, at login,
+  and nothing refreshes it - so a client connected for longer than that finds the website no
+  longer signs it in automatically. The user sees a login page, reconnecting to the lobby
+  fixes it, and nothing is lost. That is the cost of bounding the credential.
+
+  **One property is unchanged**: the game client passes the token to the website in a
+  **query string** (`ZeroKLobby/BrowserInterop.cs`), which is where URLs end up in history,
+  referer headers and proxy logs. Expiry bounds how long a leaked one is worth having;
+  moving it out of the URL is a change to a shipped client and is still worth deciding on.
+- **Shared statics the seam never modelled.** `Ratings.RatingSystems` and
+  `Ratings.MapRatings` are filled only by `ZkLobbyServer.ZkLobbyServer`, and eight website
+  files read them; `Global.AutoRegistrator`, `Global.SteamDepotGenerator` and
+  `PlasmaShared.ContentService` are the same shape. None are API calls, so no count of
+  `ILobbyServerApi` members finds them - they were found by requesting the pages on the
+  .NET 9 port and getting 500s. The login rate limiter (`VerifyIp`/`LogIpFailure`) IS on
+  the interface, but its state is the server's memory, so the port has none today.
 
 The remaining `ILobbyServerApiInProcess` members are still implemented and still used -
 by the lobby server itself, and by the `Fixer` tool through `Global.Server`. What changed

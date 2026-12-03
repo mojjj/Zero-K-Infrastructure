@@ -3623,3 +3623,379 @@ parameters. The upload downloads a URL of the caller's choosing and runs `7za.ex
 deliberate decision with its own review rather than a line inside a port branch. The fix is to
 make it a real action - public, `[HttpPost]`, with the attributes on something MVC will honour -
 and have `Index` route to it rather than call it.
+
+## Phase 1: the seam carries no entities
+
+All six blocked members now take ids. `ILobbyServerApi` is **40 members, 40 crossable, 0
+blocked** - every parameter and return type is a primitive or a protocol DTO, checked
+transitively on every pull request.
+
+| was | is | the server now |
+|---|---|---|
+| `PublishAccountUpdate(Account)` | `(int accountID)` | loads the account |
+| `PublishUserProfileUpdate(Account)` | `(int accountID)` | loads the account |
+| `AddClanChannel(Clan)` | `(int clanID)` | loads the clan |
+| `CanJoinChannel(Account, string)` | `(int accountID, string)` | loads the account |
+| `AddPlanetWarsAttackOption(Planet, int)` | `(int planetID, int)` | loads the planet |
+| `ReportUser(ZkDataContext, Account, Account, string)` | `(int, int, string)` | opens its own context |
+
+### Each one was checked before it was changed, not after
+
+**The publishes are safe to reload** because every one of the **nine** call sites calls
+`SaveChanges()` first. That was verified site by site rather than assumed - if one had published
+before saving, a fresh read would have pushed stale data to every connected client, and nothing
+would have failed loudly. It is also strictly better than before: the server stops receiving an
+entity attached to a context it does not own, whose navigations lazy-load against it.
+
+**`ReportUser`'s shared transaction was not shared.** It took the caller's `ZkDataContext`, which
+reads like a transaction boundary. The one call site opens a context purely to validate an account
+id and has nothing else pending, so the only thing that `SaveChanges()` ever committed was the
+`AbuseReport` the server had just inserted. Moving it into the server's own context changes
+nothing.
+
+**`AddPlanetWarsAttackOption` is safe to load and hand over** because `AddAttackOption` copies
+scalars out of the planet into an `AttackOption` and keeps no reference - nothing outlives the
+context the API opens.
+
+### One behaviour change, deliberate
+
+`CanJoinChannel` is an **authorization** question, and it used to be answered from the account the
+website handed over - so the caller supplied the `AdminLevel` and `DevLevel` that the answer turns
+on. The server now reads its own copy. That costs one primary-key read per call, which the old
+signature avoided only because the website had already loaded the account; a remote server would
+have to read it anyway, and an authorization check that trusts the caller's copy is not one.
+
+A side effect: an anonymous caller used to reach `acc.Name` on a null and throw. `Global.AccountID`
+is 0 for anonymous, `Find(0)` returns null, and the answer is now **false** - refusing, rather than
+500ing.
+
+### What is still in the way
+
+Nothing about the *shape* of the interface. What remains for Phase 1 is a **transport** - every
+member is still satisfied by a method call in this process - plus `RedeemSessionToken` being a
+bearer credential, and the shared statics the seam never modelled (`RatingSystems`, `MapRatings`,
+`Global.AutoRegistrator`, `Global.SteamDepotGenerator`, `ContentService`), which are recorded in
+`Zero-K.info/HOSTING.md`.
+
+## Phase 1: a transport
+
+`ZkLobbyServer/Api/` now holds an HTTP+JSON host and client for `ILobbyServerApi`, and
+`Tests.Database` drives **all 40 members over real loopback HTTP**.
+
+**HTTP because the alternatives are not available.** Both halves are .NET Framework 4.8 today:
+grpc-dotnet needs .NET Core and `Grpc.Core` is unmaintained. `HttpListener` and `HttpClient` are
+in the BCL on 4.8 and unchanged on .NET 9, so the transport survives the port rather than being
+redone by it, and Newtonsoft is already a dependency of both projects.
+
+**The interface is the allowlist.** A request names a member; the host looks it up on
+`ILobbyServerApi` and nowhere else, and invokes through the interface reference. There is no path
+from a request to a method the interface does not declare - which matters, because this API kicks
+players, posts to the moderator channel and redeems session tokens. `TypeNameHandling` is off:
+letting a payload name the type to construct is a remote code execution primitive, and every type
+here is known from the signature anyway.
+
+**Two refusals are built in rather than left to the deployment.** The host will not start without
+a secret - there is no "unset means open" mode, because that is the configuration a hurried
+deployment ends up with - and the default prefix is loopback, so exposing it has to be written
+down by whoever does it. Secret comparison is over SHA-256 digests, which are fixed length, so the
+loop is genuinely fixed-cost; the first version compared raw bytes correctly but not *obviously*
+so, which is not a property worth having in an authentication check.
+
+**The client's forty members are written out** rather than produced by a `DispatchProxy`. It is
+more typing and it is what a reader of a privileged client wants: every call is greppable and no
+reflection decides at runtime what to send. Forgetting one is not a risk, because C# will not let
+the class exist with a member missing.
+
+Fourteen members are synchronous, and this is HTTP, so something must wait. They go through
+`Task.Run` first: on .NET Framework, waiting on a task that captured an ASP.NET request context
+deadlocks. When the website is on .NET 9 the hop is harmless, and the real fix - making those
+members async - is a change to the interface and its call sites, not to the client.
+
+### The test drives the interface, not a list
+
+It reflects over `ILobbyServerApi`, invokes each member on the client with distinctive arguments,
+and compares what the recording fake received by serialising both sides. A member added to the
+interface is covered the day it is added. The seam check proves every member *could* cross; this
+proves they do.
+
+Positive controls, both of which fire:
+
+- drop an argument in the client → `KickFromServer: the arguments changed in flight`, naming it
+- remove the authentication check → `A_wrong_secret_is_refused` fails
+
+### A staleness check that made the first control pass
+
+The first run of the dropped-argument control **passed**, which is the wrong answer.
+`db/run-db-tests.sh` decides whether to rebuild by looking for `.cs` files newer than the binary
+in `Tests.Database` and `ZkData` - and the transport is in `ZkLobbyServer`, which it did not watch.
+The break was never compiled. It watches `ZkLobbyServer` now.
+
+This is the same shape as everything else this port has caught: not a wrong answer, an absent one,
+read as success. It is worth noting that the thing which exposed it was a *positive control* - the
+test suite was perfectly green before and after.
+
+### What this does not do
+
+Nothing constructs a `RemoteLobbyServerApi`. `Global.LobbyApi` is still in-process, and choosing
+between them is deployment configuration - not worth adding while the **shared statics** still
+block the split regardless: `RatingSystems` and `MapRatings` are filled only by the lobby server
+and read by eight website files, so moving it out breaks `/Ladders`, `/Charts` and every rating on
+the site no matter what the website uses to talk to it. That is the next piece.
+
+## Phase 1: the rating statics
+
+The answer turned out to be much smaller than an API, and the code already contained it.
+
+**The crash was never missing data.** `WholeHistoryRating.GetPlayerRating` already falls back to
+the `AccountRatings` table whenever its own pass has not finished - which, for a process that only
+reads ratings, is always. What threw was `GetRatingSystem`, because `whr` was an empty dictionary:
+only `ZkLobbyServer` ever called `RatingSystems.Init()`, and `Init()` does two things at once -
+create the systems, then start a pass over every battle in the database.
+
+So `Init()` is split. `CreateRatingSystems()` is the first two lines and nothing else; `Init()`
+calls it and then starts the pass. **The website calls the reader half.** Calling `Init()` there
+would have two processes doing the same expensive work and disagreeing about the answer.
+
+That covers most of the coupling at once, including a part the earlier count missed:
+`Account.GetRating` and `GetBalancerRating` are the site's universal rating accessors and go
+through the statics - 15 call sites in 6 files, on top of the 9 direct ones.
+
+### `GetTopPlayers` would have gone quiet
+
+With the systems created but no pass run, `topPlayers` is empty, so the ladder came back as a
+heading over no rows - a 200, a clean check, and a broken page.
+
+The fix was already written: the `count > 200` branch is a database query ordered by the persisted
+`LadderElo`, so it runs whenever the instance is not completely initialised, not only for large
+counts. The second branch is now also gated, because it would otherwise overwrite the rows the
+first one just produced with an empty list.
+
+`ZeroKWeb.Host` runs on `CreateRatingSystems()` and asserts the ladder has players:
+
+    ok    the ladder has players in it (66 links) - not an empty list behind a 200
+
+Positive control - restore the old condition - gives **0 links**, which is what a 200 over nothing
+looks like.
+
+### What still needs the server, and is recorded rather than guessed
+
+Three reads are genuinely in-memory and have no database behind them, so they return **empty**:
+`GetPlayerRatingHistory` (the rating graph), `GetInternalRating` (WhrController) and
+`MapRatings.GetMapRanking`. The harness prints the last one rather than asserting it, so the
+recorded state is checked against reality on every run:
+
+    note  /Ladders/Maps has 0 map rows - MapRatings has no database fallback
+
+Plus two commands: `ForceRatingsUpdate` and `ResetAll`. Those five want `ILobbyServerApi` members,
+and both the interface and the transport are ready for them - `PlayerRating`, `RankBracket` and
+`Dictionary<DateTime, float>` are already crossable, and `PlayerDay` needs a two-float DTO because
+WhrController only reads `GetElo()` and `GetEloStdev()` off it.
+
+## Phase 1: the last five rating reads
+
+The five that no table could answer are now `ILobbyServerApi` members - three queries
+(`GetPlayerRatingHistory`, `GetInternalRating`, `GetMapRanking`) and two commands
+(`ForceRatingsUpdate`, `ResetPlanetwarsRatings`). The interface is **45 members, 45 crossable**,
+and the transport test drives all of them because it enumerates the interface rather than a list.
+
+Two of them took a shape rather than a relocation:
+
+**`GetInternalRating` returns a two-float DTO**, not the `PlayerDay`. That type holds the player's
+whole game graph and `WhrController` reads `GetElo()` and `GetEloStdev()` off it. Rewiring it also
+fixed a call that was free in-process and would not have been over a wire: the original called
+`GetInternalRating` **twice per player**, once for each field.
+
+**`GetMapRanking` returns ids and numbers**, and `LaddersController` joins them to its own
+`Resources`. `MapRatings.Rating` carries a `Resource` - an EF entity, the one thing this interface
+refuses - but the rows it names are in a database the website already has. The controller
+reconstructs `MapRatings.Rating` from the DTO plus the entity, so the filters and the view below
+are untouched.
+
+### A file the lobby server was not compiling
+
+Adding these surfaced something from the transport change: **`ZkLobbyServer.csproj` does not glob.**
+It lists 102 `<Compile Include=`, and `Api/LobbyApiProtocol.cs`, `Api/LobbyApiHost.cs` and
+`Api/RemoteLobbyServerApi.cs` were in none of them. The transport shipped in a state where the
+lobby server did not contain it.
+
+Nothing failed, which is the point: the tests passed because `Tests.Database` LINKS those files,
+so they were compiled there and only there. An absent file produces no diagnostic. The moment they
+were added to the project, the compiler immediately reported five interface members the client was
+missing - the check that had been unavailable the whole time.
+
+Three project files now have to agree about these sources - the server, the port's
+`port-sources.props`, and the test - which is the same drift `port-sources.props` exists to
+manage, one layer further out.
+
+## Phase 1: deployment
+
+**One MiscVar is the whole switch.** `LobbyApiUrl` unset - which is every deployment nobody has
+changed - and the website starts the lobby server in its own process exactly as before. Set, and
+it starts none and talks to that URL with `LobbyApiSecret`.
+
+Settings live in `MiscVars` because that is where this system already keeps secrets
+(`ZkData/Secrets.cs`), both halves hold the database, and a second config file is a second thing
+to get out of step. It also adds no exposure: anyone who can read `MiscVars` could already read
+everything.
+
+**A URL without a secret refuses to start.** Not a fallback to in-process - that would start a
+second lobby server beside the one already running, and two servers against one database both
+accept logins and both run PlanetWars turns. Refusing is the safer failure, and the message names
+the missing MiscVar.
+
+`ZkLobbyServer.Standalone` is the other end: `ZkLobbyServer` was a Library with **no entry point**,
+which is why the only way to run it was inside the IIS worker, which is why an app-pool recycle
+disconnected every player. It is in the solution and built by CI, because a project nothing builds
+rots quietly.
+
+### The reverse dependency, which is what is actually left
+
+Everything in Phase 1 so far was the website reaching into the lobby server. The last thing is the
+other direction: **`IPlanetwarsEventCreator` is implemented once, in the website**, and it formats
+the event feed's HTML - `Global.UrlHelper()`, `HtmlHelperExtensions.PrintAccount`, `PrintClan`,
+`PrintPlanet`. The server calls it from 19 places.
+
+The standalone host throws there rather than stubbing it. A stub returning plain text would
+compile, run, and quietly fill the site's event feed with unlinked events that nobody would notice
+until they went looking for a link - which is the failure mode this port has spent its whole
+length avoiding. So a standalone server runs with PlanetWars offline and not otherwise, and the
+decision is named: move the formatting somewhere both halves can use - much of what it needs is
+already in `HtmlHelperExtensions.Portable.cs` - or make events something the server asks the
+website to write.
+
+### What is checked
+
+The configuration decision is a function, so it is tested rather than deployed and hoped for: the
+default is in-process, a URL without a secret throws naming the MiscVar, asking for a client with
+no URL is a programming error, and a standalone server listens on loopback unless told otherwise.
+
+## Phase 1: the event formatting is shared
+
+The last coupling ran the other way - the lobby server reaching into the **website** - because
+`IPlanetwarsEventCreator` was implemented once, in Zero-K.info, and formatted the event feed's
+HTML there. It is now `ZkData/ZkHtmlFormat.cs` and `ZkData/PlanetwarsEventFormatter.cs`, and a
+standalone server writes events.
+
+### There were two copies, and that was checked before they were merged
+
+`PrintAccount`, `PrintClan`, `PrintFaction`, `PrintPlanet`, `PrintStructureType`,
+`PrintFactionTreaty` and `PrintRoleType` existed twice: in the MVC 5 helpers and in the port's
+rewrite - about 150 lines, near-verbatim. Extracting the string literals from both and comparing
+them showed the format strings identical, which is why one implementation can replace both rather
+than a third joining them.
+
+### Pinned first, then moved
+
+Nine outputs were **recorded by running the current implementation** - not written from reading it
+- as assertions in `ZeroKWeb.Render`. Then the bodies were moved *by extraction*: a script took
+them out of the port's file and made three substitutions (the ambients became context fields, the
+`MvcHtmlString` wrapper came off). Nothing was retyped, which is the failure this port has already
+paid for twice.
+
+After the move all nine still match, byte for byte.
+
+**What the recording does not cover is the URLs.** The render harness has no route table, so every
+`href` comes out empty. That decided the design: the context carries a URL *builder* rather than
+the formatters assembling paths. Hard-coding `/Clans/Detail/{id}` would have been tidier, would
+have changed what every existing caller emits, and the harness could not have told anyone.
+
+### What each caller supplies
+
+| caller | viewer | URLs |
+|---|---|---|
+| website helpers | the request's `Global.FactionID`, `ClanID`, `IsModerator` | MVC 5's `UrlHelper`, unchanged |
+| port helpers | the same, through its own helper | its own `UrlHelper`, unchanged |
+| standalone server | **none** - there is no viewer | absolute, on `GlobalConst.BaseSiteUrl` |
+
+Absolute in the last case because the events are read on the website, and a root-relative link
+written by a process that is not the website is a link to nowhere. No viewer because a server has
+none - and that is what the in-process server already produced, since it had no request either.
+
+One thing deliberately **not** changed: an event's HTML is rendered once and stored, so a colour
+that depends on whoever triggered it is baked in for everyone who reads the feed afterwards. That
+is arguably wrong and it is today's behaviour; it is not this change's business.
+
+### A silent no-op caught on the way
+
+The first wiring passed `null` for the server and used `server?.GhostSay(...)`, so every channel
+announcement would have been dropped while the events still appeared on the site - the only
+symptom being a clan never hearing about its own planet. It now throws if the server was never
+attached.
+
+## Phase 1: the single sign-on token
+
+`RedeemSessionToken` was the last item, recorded as "a bearer credential exchange - whatever
+carries it has to be as trusted as the token table is". Now that there IS a wire, that is a
+concrete requirement rather than a note.
+
+**The transport refuses plaintext off loopback.** Both the shared secret, in every request's
+Authorization header, and the sign-on token cross this connection. On loopback nothing leaves the
+machine; anywhere else, plaintext hands both to whoever is on the path. `https` or loopback, or it
+does not start - host and client both check, so a misconfiguration is caught at whichever end is
+wrong.
+
+HttpListener's wildcards are handled explicitly: `http://+:8200/` and `http://*:8200/` look
+hostless and bind every interface the machine has, so they are not loopback.
+
+**The opt-out exists and has to be said.** `LobbyApiAllowInsecureTransport` covers the real case -
+a private segment where a certificate is not available - on the same principle as the host
+refusing to listen without a secret: the unsafe configuration is reachable, never accidental.
+
+**The token comes from a cryptographic generator now**, 256 bits base64url, replacing
+`Guid.NewGuid().ToString()`. A version-4 GUID does come from a strong generator on .NET, so this
+is not a break - but `Guid` is a *uniqueness* primitive and nothing in its contract promises
+unpredictability, which is the property a bearer credential needs. Being right by accident is not
+a thing to leave in an authentication path, and the replacement costs nothing. Clients treat the
+token as opaque, so the change in shape reaches nothing that reads it.
+
+### Two things deliberately not changed
+
+**No expiry.** A token lives until it is redeemed - which removes it, so it is single use - or
+until the account logs out. A token captured before its legitimate use is still good.
+
+**It travels in a query string.** `ZeroKLobby/BrowserInterop.cs` puts it in the URL when opening
+the site in the embedded browser, which is where URLs end up in history, referer headers and
+logs.
+
+Both are the lobby protocol and the game client rather than the process split, and changing either
+alters behaviour a shipped client depends on. They are written down here and in HOSTING.md rather
+than changed in a Phase 1 branch.
+
+## Phase 1: session tokens expire
+
+The last recorded property. A token used to live until redeemed - which is single use - or until
+the account's tokens were cleared. A bearer credential that signs someone into the website and
+never expires is worth bounding even when it is usually spent within seconds of being issued.
+
+`SessionTokenStore` now holds the whole lifecycle in one place: issue, redeem, clear-for-account,
+prune. It takes its clock, so the tests move time rather than sleeping - a test that waits out a
+real lifetime either takes a day or tests a lifetime nobody runs.
+
+Three decisions worth naming:
+
+**Expiry is enforced on redeem**, not by a timer, so there is no window where a token is expired
+but something still says otherwise. Pruning is opportunistic, on issue, because the store lives as
+long as the server does and would otherwise keep every token anyone was ever issued - which the
+tests check by filling it and watching it sweep.
+
+**An expired token is consumed anyway.** Leaving it in place would make redemption a way to ask
+whether a token exists, which is a question worth denying to anyone holding a stolen log.
+
+**A configured lifetime of zero or less is not honoured.** It reads as "turn expiry off" and would
+actually make every token dead on arrival, so it falls back to the default along with anything
+else unparseable.
+
+### The cost, which is real
+
+The client receives its token **once**, in the login response, and nothing refreshes it. A client
+connected for longer than the lifetime finds the website no longer signs it in automatically: the
+user sees a login page and reconnecting to the lobby fixes it. The default is 24 hours and the
+lifetime is a MiscVar, so it can be moved without a deploy.
+
+Positive control: removing the expiry check fails exactly the two expiry tests and nothing else.
+
+### Still not changed
+
+The game client passes the token in a **query string**, which is where URLs end up in history,
+referer headers and proxy logs. Expiry bounds how long a leaked one is worth having; moving it out
+of the URL changes a shipped client and remains a decision rather than a port task.

@@ -104,9 +104,15 @@
     <Compile Include="..\Shared\PlasmaShared\UnitSyncLib\ModMissionSlot.cs" Link="Linked\UnitSyncLib\ModMissionSlot.cs" />
     <Compile Include="..\Shared\PlasmaShared\UnitSyncLib\VfsMode.cs" Link="Linked\UnitSyncLib\VfsMode.cs" />
     <Compile Include="..\ZkData\PayPal\PayPalInterface.cs" Link="Linked\PayPalInterface.cs" />
+    <Compile Include="..\ZkLobbyServer\PlanetWarsApi.cs" Link="Linked\PlanetWarsApi.cs" />
+    <Compile Include="..\ZkLobbyServer\TourneyApi.cs" Link="Linked\TourneyApi.cs" />
+    <Compile Include="..\ZkLobbyServer\RatingApi.cs" Link="Linked\RatingApi.cs" />
+    <Compile Include="..\ZkLobbyServer\ILobbyServerApi.cs" Link="Linked\ILobbyServerApi.cs" />
     <Compile Include="..\ZkData\SpringFilesUnitsyncAttempt.cs" Link="Linked\SpringFilesUnitsyncAttempt.cs" />
     <Compile Include="..\ZkData\SteamWebApi.cs" Link="Linked\SteamWebApi.cs" />
     <Compile Include="..\ZkData\Secrets.cs" Link="Linked\Secrets.cs" />
+    <Compile Include="..\ZkData\ZkHtmlFormat.cs" Link="Linked\ZkHtmlFormat.cs" />
+    <Compile Include="..\ZkData\PlanetwarsEventFormatter.cs" Link="Linked\PlanetwarsEventFormatter.cs" />
     <Compile Include="..\Shared\PlasmaShared\PriorityScheduler.cs" Link="Linked\PriorityScheduler.cs" />
     <Compile Include="..\Shared\PlasmaShared\Relation.cs" Link="Linked\Relation.cs" />
     <Compile Include="..\Shared\LobbyClient\Protocol\Messages.cs" Link="Linked\Protocol\Messages.cs" />
