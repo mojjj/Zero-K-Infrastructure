@@ -1,4 +1,4 @@
-# Migrating ZkData from Entity Framework 6 to EF Core
+﻿# Migrating ZkData from Entity Framework 6 to EF Core
 
 EF6 does not run on .NET 9. It is the first blocker in the port: everything else in
 Phase 3 waits behind it, because `ZkData` is referenced by the website, the lobby server,
@@ -3603,9 +3603,179 @@ view - still moves it out of `compiles` and into the report.
     other                      0
 
 **Every view in Zero-K.info either compiles on .NET 9 or has a ported copy that does.** Thirteen
-controllers are linked. What remains is not view work: the tripwires mark the places where the
+controllers were linked at that point; **30 of 34 are now** - see "Phase 3: the remaining
+controllers" below. What remains is not view work: the tripwires mark the places where the
 website reaches for something that lives in another process, and Phase 1 is where those get
 answered.
+
+## Phase 3: the remaining controllers
+
+**30 of Zero-K.info's 34 controllers now link.** The view port had taken 20; this took the other
+ten that could go, and the four that cannot are named below with the reason rather than left to
+look like work nobody got to.
+
+Linking all 14 at once and reading the compiler was the whole method, and it paid for itself
+immediately: **six needed nothing at all** - Autocomplete, Download, Images, Replays, Static and
+Wiki. Reading their usings first would have suggested otherwise for at least two of them.
+
+**The masking trap appeared again, twice in one sitting.** Four files had declaration-level errors,
+and Roslyn binds no method bodies while those stand - so the first run reported 7 errors in 4
+files, and looked like a small job. Removing those four surfaced 12 more in files that had
+appeared clean, and fixing the declaration errors surfaced 5 more after that. The count only
+means something once it stops changing.
+
+What the ten needed:
+
+- **`ToHex` was stranded**, the ninth thing found marooned in the half of `Utils.cs` that needs
+  System.Drawing. `GithubController` hashes the webhook body and compares hex against
+  `X-Hub-Signature`, so a 900-line GDI+ file was holding up a whole controller for one
+  StringBuilder loop. Moved to `Utils.Enumerable.cs`. `GlobalConst.MapBansPerPlayer` was the same
+  shape - a bare `const int` in the half that pulls in WCF, blocking four call sites in
+  `MapBansController`.
+- **`[Auth]` twice on one action.** `MapBansController.Update` carries it above and below its doc
+  comment, which MVC 5 accepts because `AuthorizeAttribute` is declared `AllowMultiple = true`.
+  The port's shim had not said so and failed with CS0579. **The shim was corrected, not the
+  source**: a duplicate filter runs twice and answers the same, while a shim stricter than the
+  framework it stands in for silently narrows what the port can accept.
+- **`System.Web.Services.Description`**, named by a using in `PostHistoryController` and used
+  nowhere - the same dead-using shape as the others, and the file's only declaration blocker.
+- **Headers are `StringValues`, not `string`.** `GithubController` did `Request.Headers[...]
+  .Substring(5)` and `switch (eventType)`, neither of which `StringValues` supports though it
+  converts to string implicitly. Naming the type at the two call sites compiles on both stacks.
+- **Two new twins**, both because C# has no extension properties - the same wall as `Server.MapPath`
+  and `Request.Params`. `Request.Form.AllKeys` became `AllKeysCompat()`, and `Request.InputStream`
+  became `RequestInputStream()`.
+
+**`RequestInputStream` is not a pass-through, and the reason is a runtime failure a compiler
+cannot see.** Kestrel refuses synchronous stream reads unless `AllowSynchronousIO` is set, and this
+port does not set it - so `Request.Body.CopyTo(...)`, which is exactly the MVC 5 call site's shape,
+compiles perfectly and throws when a webhook arrives. The Core twin copies the body asynchronously
+into a `MemoryStream` and blocks, which also makes it seekable: `Request.Body` is read-once, and a
+second reader would otherwise get an empty stream rather than an error. One webhook is an
+affordable place to block, and it is the trade `RemoteLobbyServerApi` already makes.
+
+**A latent defect found on the way.** `PostHistoryController` borrows `ForumController` through
+`DependencyResolver.Current.GetService(...)` and calls `SubmitPost` on it. A controller resolved
+that way has no `ControllerContext`, and `SubmitPost` reads `Request.UserHostAddressCompat()` - so
+that path appears to throw a `NullReferenceException` on MVC 5 today. The twin sets the context in
+**both** stacks, which makes the port work and changes MVC 5 from apparently-broken to working.
+That is a production behaviour change and is called out rather than buried; it was not reachable
+in any other way while keeping one source.
+
+**The four that do not link, and why:**
+
+| controller | blocker |
+|---|---|
+| `PlanetwarsController.Imaging.cs` | `Bitmap.SaveJpeg`/`GetResized` and `Server` - System.Drawing imaging, the blocker measured in `Shared/PlasmaShared/IMAGING-MIGRATION.md` |
+| `ContentServiceController` | **imaging**, as it turned out - see below |
+| ~~`MissionServiceController`~~ | **Linked.** See below. |
+| ~~`ContributionsController`~~ | **Linked.** See below - the ordering trap was real, and worse than predicted. |
+
+## Phase 3: ContributionsController, and a defect the compiler could not see
+
+**31 of 34.** The PayPal IPN handler passes `Request.Params` and `Request.BinaryRead(...)` to
+`ImportIpnPayment` in one call, and `VerifyRequest` posts those raw bytes straight back to PayPal -
+so the parsed fields and the raw bytes have to describe the same request. In ASP.NET Core reading
+the form consumes the body, and C# evaluates arguments left to right, so a literal translation
+parses the form and then hands PayPal an empty body to verify. **It compiles. The contribution is
+recorded. Every real payment gets stamped VERIFICATION FAILED by a site that logs nothing.**
+
+So the two became one twin, `ReadIpnRequest(out raw)`, which buffers the body, reads it once as
+bytes, rewinds, and only then parses the form. The MVC 5 half keeps the original evaluation order
+rather than tidying it, because classic ASP.NET buffers the entity body and the two reads interact.
+
+**Then the harness found the same bug one layer further down, in code that was already merged.**
+`ZkAuth.UseZkAccount` looks for a game-client session token, and on every request with a form
+content type it read `Request.Form` to find one - consuming the body before any action ran. The
+careful twin still returned `rawlength=0`. The middleware now buffers and rewinds, which is the
+real fix: it was breaking raw-body access for anything downstream, not just this controller.
+
+**This is why the check exists.** `CheckIpnBodyRead` in `ZeroKWeb.Host` posts a real IPN body over
+HTTP and asserts the raw bytes and the parsed fields **from one request** - either alone passes
+while the other is broken, which is the exact shape of the bug. It caught a defect in the first
+implementation of the twin, written by someone who had just finished describing the trap in a
+commit message.
+
+`Global.PayPalInterface` is constructed in the port's shim, because the payment still has to be
+recorded. What it cannot do is announce: the real Global wires `Error` and `NewContribution` to
+`LobbyApi.GhostSay`, and `LobbyApi` is null here. Both events are traced saying so, rather than
+attached to handlers that would throw on a payment - losing a contribution to protect a chat
+message. It becomes real when the port constructs a `RemoteLobbyServerApi`.
+
+**A harness trap worth recording, since it cost an hour and produced a wrong claim.** A stale
+`ZeroKWeb.Host/Controllers/HomeController.cs` and `ZeroKWeb.Host/Views/_ViewStart.cshtml`, both
+untracked and both superseded once the site's own controllers and views were linked, made the Host
+project glob its own `Views/` directory alongside the linked one. **Every view then failed to
+resolve - 37 checks - and none of it was in git.** A clean worktree at the same commit passed all
+of them. So: when the harness fails wholesale, check `git status` for untracked files in
+`ZeroKWeb.Host` before believing anything about the commit.
+
+## Phase 3: the service controllers, and what stopped the other one
+
+**32 of 34.** `MissionServiceController` links; `ContentServiceController` does not, and the reason
+is not the one recorded for it.
+
+Both needed the same two things, and both were straightforward:
+
+- **`AsyncController`** - MVC 5 needed telling that a Task-returning action should be awaited.
+  ASP.NET Core awaits every action, so the port is an empty subclass of `Controller`. It also
+  carries a `TempDataProvider` property, because both controllers set one "to disable session state
+  upkeep": MVC 5 tried to reach TempData through session state and threw when sessions were off,
+  while Core's default provider is cookie-based and needs no session. The property keeps the value
+  and nothing else, which is faithful rather than empty - the problem it works around cannot occur
+  here, and neither controller reads TempData.
+- **`NullTempDataProvider` had to be written twice.** MVC 5's `ITempDataProvider` takes a
+  `ControllerContext` and Core's takes an `HttpContext`. No shim bridges that, so it is a twin.
+- **`[ServiceContract]` and `[OperationContract]`** are supplied as inert attributes in
+  `ZkData.Core/Ef6Compat/ServiceModelCompat.cs`. `ZkData.IMissionService` carries them, nothing in
+  the port reads them, and deleting them from production would break the `.svc` still serving
+  installed editors. They go when it does.
+- **EF6's `DbContext.Configuration`**, three lines of `ProxyCreationEnabled = false`. The shim
+  accepts `false` - which is already true, since this context never calls `UseLazyLoadingProxies` -
+  and **throws on `true`**, because a caller asking for proxies wants lazy loading and silently not
+  providing it is how this port produced null navigations that looked like missing data.
+
+**Then MissionUpdater, and two blockers nobody had written down.** Publishing a mission rewrites the
+mission archive, and to do that `MissionUpdater` needs **unitsync** (the native Spring library, the
+same thing that makes AutoRegistrator a tripwire) and **MonoTorrent** (`Shared/MonoTorrent`, a
+vendored .NET Framework project) to build the mission's torrent. Linking it was tried first and
+meant writing a fake MonoTorrent API surface - `TorrentCreator.Path`, `.Create`, `Hash` - for the
+compiler, which is the "compiles and does nothing" failure at the scale of a library. So the file is
+not linked and `ZkData.Core/Ef6Compat/MissionUpdaterTripwire.cs` stands in its place: five of the
+six operations work, and `SendMission` throws naming both missing pieces.
+
+**`ContentServiceController` is blocked on imaging, not on anything it says.** Its implementation
+calls `PlasmaServer.DownloadFile`, `GetResourceData`, `RegisterResource` and `ToResourceData`, and
+that half of `PlasmaServer` resizes minimaps with `Image.FromStream`, `Bitmap`, `Graphics` and
+`PixelFormat`. So it joins `PlanetwarsController.Imaging.cs` behind
+`Shared/PlasmaShared/IMAGING-MIGRATION.md`, and **one blocker now accounts for both remaining
+controllers** - which is worth knowing when deciding what to do next.
+
+Groundwork for it was written and then reverted rather than left in: splitting
+`EngineDownload.VersionNumberComparer` into a portable half, and moving `Utils.MakePath` and
+`GetAlternativeFileName` out of the GDI+ half. All three are real and will be wanted when imaging
+lands; none of them serves anything today, and an unexplained production edit is worse than
+repeating ten minutes of work.
+
+**`/MissionService` has now been requested on .NET 9.** `CheckMissionServiceJson` posts to it and
+asserts dispatch by request class, the response envelope, and - the one carrying weight - that a
+mission that does not exist comes back as a `DeleteMissionResponse` carrying `Error` rather than a
+500, because WCF turned that exception into a fault and this endpoint turns it into a field. The
+list assertion deliberately claims only that the envelope is right: the fixture holds no missions,
+and an empty list is exactly what it should produce.
+
+## Phase 3: 34 of 34 controllers
+
+The last two - `PlanetwarsController.Imaging.cs` and `ContentServiceController` - were both
+blocked by System.Drawing, and both are now through the imaging seam. The detail is in
+`Shared/PlasmaShared/IMAGING-MIGRATION.md`; in short, the seam grew a quality-aware JPEG resize
+and a compositing operation, the galaxy renderer returns encoded bytes instead of a `Bitmap`,
+and `PlasmaServer`'s map thumbnail goes through `ImageSizing.ScaledToFit`, which had been
+extracted and tested for exactly that call site.
+
+**Every controller in Zero-K.info now compiles on .NET 9**, with 123 views and every bucket at
+zero. What remains is not "does it compile" but "does it run": the tripwires mark where it
+cannot - unitsync, MonoTorrent, the lobby server - and those are the remaining work.
 
 ## A finding in production code, unrelated to the port
 

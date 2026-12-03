@@ -1,4 +1,4 @@
-# Replacing System.Drawing imaging for .NET 9
+﻿# Replacing System.Drawing imaging for .NET 9
 
 This is the second blocker in the Phase 3 port, after EF6 (`ZkData/EFCORE-MIGRATION.md`).
 
@@ -115,13 +115,123 @@ ones. Accepted rather than reverted: the alternative is widening `IImageProcesso
 with a resampler argument for one call site, and these icons are small and regenerate
 routinely.
 
-### `ToBytes` — **still open**
+### `ToBytes` — **decided 2026-09-25: fixed for new maps, stored images left alone**
 
-The aspect-ratio and size defects below are unchanged and unwired. The decision is not about
-imaging libraries: it is whether to re-process the minimaps already uploaded, which needs a
-backfill and a way to tell a corrected image from an uncorrected one. Fixing it for new maps
-only would leave two generations of minimaps side by side with no way to tell them apart,
-which is worse than the known defect.
+`ToBytes` now uses `BoundedByLongestSide`, so a newly registered map gets undistorted images
+bounded by the 256 that `AutoRegistrator` has been asking for all along. Images already stored
+are not touched.
+
+**The objection recorded here was wrong, and that is what unblocked it.** It said the two
+generations would sit side by side "with no way to tell them apart". They are trivially
+distinguishable: unitsync's minimap is square, `FixAspectRatio` stretches it to the map's true
+ratio **R**, and the old rule then applied R a second time - so a legacy image has aspect **R
+squared** where a correct one has **R**, and the database knows R. That is
+`ImageSizing.LooksLikeLegacyToBytes`, with tests, and
+
+    ZK_CONNECTION_STRING=... dotnet run --project ZkData.Core -- minimaps /path/to/Resources
+
+reports how many stored images are of each kind, with examples and the size each should have
+been. It only reads.
+
+**The backfill exists too**, as the re-stretching option:
+
+    ZK_CONNECTION_STRING=... dotnet run --project ZkData.Core -- backfill-minimaps <dir> [--apply] [--touch]
+
+It corrects the minimap, metal map and height map of every legacy resource and regenerates the
+thumbnail from the corrected minimap - the thumbnail being the case where the defect hides best,
+since its dimensions were always right and only its content was distorted.
+
+Three things about it are deliberate:
+
+- **It writes nothing without `--apply`**, and copies every file it overwrites to `<name>.legacy`
+  first, so a run is undone with `mv`. These are the only copies of images whose originals live in
+  map archives that would need re-scanning with unitsync to reproduce.
+- **It is idempotent**, because `LooksLikeLegacyToBytes` stops recognising an image once it has
+  been corrected. That is asserted as a property over a range of ratios, not as an example.
+- **`--touch` is opt-in.** It moves `LastChange` so clients re-sync rather than keeping the image
+  they already have; it is off by default because it is a database write and a first run is
+  usually a rehearsal.
+
+**What it cannot do is recover detail.** The old rule resized the short axis away, and no stretch
+brings it back: a corrected 2:1 minimap is geometrically right and softer than one registered
+today. The correction keeps the long axis at its stored resolution for that reason - throwing away
+the axis that survived would lose more.
+
+### The lossless option: re-registration
+
+Going back to the archive does recover the detail, because unitsync renders the images again.
+`UnitSyncer.Scan` takes a list of resources to register **again** although the database already has
+them, and `AutoRegistrator.ReregisterResource(name)` downloads the archive first - a map registered
+long ago is usually not on the machine, and Scan only sees archives it can find. A SuperAdmin POST
+to `/Admin/ReregisterResource` drives it.
+
+**One map per call, deliberately.** Every part of this - unitsync, the archive download, the upload
+through RegisterResource - is something no test in this repository can exercise: there is no
+unitsync here and no map archives. So the unit of work is the one a person can check the result of
+before doing the next, rather than a loop that is either fine or has quietly rewritten a library.
+
+**It is therefore compiled, not verified**, and that distinction is the point. What is known: the
+website, AutoRegistrator and the .NET 9 port all build with it, the ordinary scan is unchanged
+because the force list defaults to null, and `RegisterResource` already rewrites stored images when
+the same md5 arrives again, which is the path it depends on. What is not known is how it behaves
+against a real archive, and the only way to find out is to run it on one map and look.
+
+Suggested order for whoever does: `minimaps` to list the affected maps, re-register **one**, check
+its images and its thumbnail on the site, then decide between doing the rest that way and running
+the in-place `backfill-minimaps` for the ones not worth a download.
+
+Note what the defect actually did, since it was never a cosmetic rounding: for a 2:1 map the
+stored minimap, metal map and height map were squashed to 4:1, and the thumbnail
+`PlasmaServer` derives from them was then stretched back to 2:1 - correct dimensions, distorted
+content. In the local fixture 26 of 68 resources are non-square.
+
+## 2026-09-25: the last two call sites, and 34 of 34 controllers
+
+**Every controller in Zero-K.info now compiles on .NET 9.** The two that were left were the
+two blocked here, and they needed the seam to grow by two operations.
+
+**`SaveResizedJpeg(bytes, size, path, quality)`.** `PlasmaServer` writes map thumbnails at
+JPEG quality **100** and the galaxy render at **85**, both chosen deliberately; ImageSharp's
+default is 75. Porting those call sites through the quality-less `SaveResized` would have
+compiled, passed every test, and quietly made both worse - so quality is on the interface, and
+a test asserts that quality 100 produces a bigger file than quality 10. Breaking it (dropping
+the encoder argument) fails that test, checked.
+
+**`ComposeJpeg(background, overlays, quality)`.** The galaxy map is a background with a planet
+icon drawn at each planet's position, which is compositing and did not fit a seam built around
+resize-and-save. Overlays carry a `System.Drawing.Rectangle` and are stretched into it, which
+is what `Graphics.DrawImage(image, x, y, w, h)` did.
+
+It returns **bytes rather than writing a file**, and that is what let the call site cross:
+`Index` needs the dimensions as well as the image, and both are now had without naming an
+imaging type. It also makes the operation testable - the tests decode the result and assert
+which colour won at a point inside the overlay and at a point outside it, compared loosely
+because JPEG is lossy. Drawing every overlay at (0,0) instead of its rectangle fails two of
+them, checked.
+
+**The arithmetic went to `ImageSizing.PlanetIconPlacement` first**, with four tests, including
+one that pins the *truncation*: the width truncates before the height is derived from it, and
+the halving truncates again. Computing in doubles and rounding once would be defensible and
+would move every planet by a pixel, which is not what a port is for.
+
+**`PlasmaServer`'s thumbnail sizing was already extracted** - `ImageSizing.ScaledToFit` was
+written from exactly those lines and had been waiting, tested, since step 0.
+
+**One branch was not ported, deliberately.** `GenerateGalaxyImage`'s `antiAliasingFactor`
+composed at a multiple and resized down. It was unreachable: the only caller takes the
+defaults, and the parameter was pinned to 1 by a FIXME saying the Bitmap path had issues. It
+now throws if anything passes something else, rather than being silently ignored or ported
+untested - supersampling is a change to what the galaxy looks like, not a port.
+
+**Two more things were found stranded in the GDI+ half of `Utils.cs`**, which is now a
+familiar shape: `SafeDelete` (eleven lines that swallow an exception, and the last thing
+keeping `PlasmaServer` off the port) and, for `ContentServiceImplementation`,
+`EngineDownload.VersionNumberComparer`, split into a portable half.
+
+**Still not done, and unchanged:** `UnitSync.cs` - the interop rewrite - and `ToBytes`, whose
+aspect-ratio and size defects are a backfill decision rather than an imaging one. `ZeroKLobby`
+keeps System.Drawing either way. `ResizedImageCache` is keyed on an `Image` and is only used
+by paths that have not moved.
 
 ## Suggested order
 
@@ -149,17 +259,12 @@ which is worse than the known defect.
      the interop rewrite described above, not a call-site change.
    - `GetResized` / `GetResizedWithCache` in `ZeroKLobby`: a WinForms client that is not
      part of this port and keeps System.Drawing either way.
-2. **Half done:** `Imaging/ImageSharpImageProcessor.cs` exists and is tested. It is
-   linked into `Tests.Portable` and exercised on **.NET 9, on Linux**, where
-   System.Drawing.Common cannot run at all - real bytes, real files: dimensions, that the
-   output reads back as an image, and that the file extension still chooses the format,
-   which the news upload path depends on.
+2. **Done.** `Imaging/ImageSharpImageProcessor.cs` is what `Images.Processor` returns, and has
+   been since 2026-09-21. It is linked into `Tests.Portable` and exercised on **.NET 9, on
+   Linux**, where System.Drawing.Common cannot run at all - real bytes, real files.
 
-   It is **not wired up**. `Images.Processor` still defaults to System.Drawing, because
-   switching what the server writes to disk wants comparing on a deployment rather than in
-   a compiler. The two libraries use different resampling kernels, so output will differ
-   slightly by design; whether that difference matters is a question for eyes, not
-   assertions.
+   (This section said "not wired up" for four days after it was. The decision above was the
+   true one; this is why the two halves of a document should not both describe state.)
 
    Version, since it is less obvious than it looks: **ImageSharp 2.1.13**. The 2.x line is
    Apache-2.0 and supports .NET Framework 4.8, so it lives in the codebase *before* the
@@ -169,7 +274,43 @@ which is worse than the known defect.
    clean. Verified by restoring each on both target frameworks.
 3. `ResizedImageCache` - its key is an `Image`, so it changes with whatever type replaces
    it.
-4. `UnitSync.cs` last, on its own, with map files to hand.
+4. **Half done - see below.** `UnitSync.cs`: the arithmetic is out and tested, the Bitmaps remain.
+
+## 2026-09-25: unitsync, as far as it goes without a decision
+
+**What moved:** the arithmetic. `PixelBuffers` unpacks unitsync's raw buffers - 16-bit RGB565 for
+the minimap, 8-bit greyscale for the height and metal maps - into tightly packed RGB24, and
+`ImageSizing.MinimapAspectCorrection` is `FixAspectRatio`'s sizing. Both are pure, both are tested
+on .NET 9 on Linux, and `UnitSync.cs` now calls them instead of doing it inline.
+
+**What did not move:** `UnitSync` still returns `Bitmap`, because `Map` holds `Image` fields,
+`Utils.ToBytes` takes an `Image`, and `AutoRegistrator` passes them along. `GdiPixelBridge` is the
+one remaining piece of System.Drawing in that path, and it is where the next cut goes.
+
+**The interesting part is how it was verified**, because "cannot be tested without unitsync and
+real map files" was true of the old code and is no longer true of this part. Two things could not
+be checked on Linux and both are now checked on the **Windows CI job**, which gained its first
+Windows-only reason to exist:
+
+- **5-6-5 to 8-8-8 scaling.** GDI+ unpacked the minimap by its own rule, and the plausible
+  candidates - `x * 255 / 31` and bit replication `(x << 3) | (x >> 2)` - agree at 0 and 31 and
+  differ in between, which is a shade on every pixel of every minimap. `Tests/UnitSyncPixelTests`
+  compares the two implementations for **all 65,536 values**.
+- **Channel order and row padding.** `Format24bppRgb` is BGR in memory despite the name, and GDI+
+  pads every row to a four-byte boundary. Both mistakes are invisible on the height and metal
+  maps, which are grey - so they are asserted on coloured pixels and at a width (3) where the
+  padding bites.
+
+**Copying rather than wrapping.** The old `new Bitmap(size, size, stride, format, pointer)` handed
+GDI+ a pointer into unitsync's own memory and kept it. The bytes are copied out now, so nothing
+downstream holds a buffer unitsync may free.
+
+**What finishing requires is a decision, not more porting.** `Map.Minimap` would become encoded
+bytes, `Utils.ToBytes` would move onto the imaging seam, and `AutoRegistrator`'s three call sites
+would follow. That is mechanical - but `ToBytes` is where the aspect-ratio and size defects live,
+and porting it means either preserving them deliberately in the new code or fixing them, which is
+the backfill question below and is not the port's to answer.
+
 
 Only step 1 is verifiable in this repository today. Steps 2-4 need either a test
 deployment or the native unitsync library.
