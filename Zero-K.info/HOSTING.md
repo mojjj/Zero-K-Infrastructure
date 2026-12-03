@@ -246,12 +246,86 @@ symlinks to get past it.
 a minute. `test_pullrequest.yml` still does the full Framework build on the self-hosted
 Windows runner, and still has to.
 
+**Both processes run together, against one database, and talk (2026-09-26).**
+
+    ./tools/stack.sh            bring both up, check they are talking, tear down
+    ./tools/stack.sh --serve    bring both up and leave them running
+
+The website is the .NET 9 port on Kestrel; the lobby server is `ZkLobbyServer.Standalone` under
+mono; the switch is the `LobbyApiUrl` MiscVar. **`Global.LobbyApi` now builds a
+`RemoteLobbyServerApi` from it** rather than answering null - the note that used to sit there
+said a switch could not safely be flipped until the shared statics were answered, and they were.
+Unset, it is still null, which is what the fixture leaves it as, so CI is unchanged.
+
+The port links the **client** half of the transport only, never `LobbyApiHost`: linking that
+would put an HttpListener in the website. `DefaultPrefix` moved to `LobbyApiConfiguration` for
+the same reason - a client asking for the default should not drag a listener behind it.
+
+The check that matters is the negative one. `HomeController.Index` asks the lobby server for
+`ConnectedUserCount`, so the front page answers 200 with the server up and **500 with it
+stopped**; a 200 on its own would prove the page rendered, not that it ever asked. The first
+version of this script checked `/Battles`, which never calls the lobby server and answers 200
+with nothing running at all.
+
+**What has still not happened is a player connecting and a game being watched.**
+
+**The lobby server runs, as its own process, on Linux (2026-09-25).**
+
+    ./tools/lobby-container.sh            build it, start it, check it comes up
+    ./tools/lobby-container.sh --serve    leave it running
+
+This is the thing Phase 1 was for, and the line above it in this document - "what remains is
+running it" - was true until now. `ZkLobbyServer.Standalone` runs under mono in a container,
+reads its configuration from the MiscVars in the shared database, initialises the rating
+systems from it, starts the server and answers on its API port. Not ported to .NET 9, which is
+not what Phase 4 asks: `ZkLobbyServer` is .NET Framework 4.8 and EF6, and running it off
+Windows is a different question from porting it.
+
+It builds through `tools/build-website.sh` rather than a Dockerfile of its own, so there is one
+implementation of "compile this .NET Framework project under mono".
+
+**Running it found something nothing else would have.** `LoginChecker` opens the MaxMind GeoIP
+database from whatever directory it is handed as a site path, while the server is being
+constructed - which is *after* a full WHR pass. The website never hit it, because it passes
+`MapPath("~")` and the file sits in that directory. The standalone defaults its site path to
+the working directory, so the first real run died two minutes in with a
+`FileNotFoundException` from inside MaxMind, naming a path nobody had chosen. It now refuses at
+once, naming the file and where the repository keeps it, and the container carries it.
+
+**The ported site runs in a Linux container (2026-09-25).**
+
+    ./tools/site-container.sh            build it, run it, check it answers
+    ./tools/site-container.sh --serve    leave it running on http://127.0.0.1:5200
+
+`Dockerfile` builds `ZeroKWeb.Host` on `dotnet/sdk:9.0` and runs it on `dotnet/aspnet:9.0` -
+no IIS, no .NET Framework, no mono, no System.Drawing anywhere. Every controller and all 123
+views are compiled into the image by the Razor SDK. It needs the database
+`db/docker-compose.yml` starts, which it reaches over the host's loopback the same way
+`tools/dotnet.sh` does.
+
+**What it does not prove** is that this can replace the live site. The entry point is the
+harness host; the lobby server is not in it, the two WCF endpoints have no home here, and the
+unitsync and MonoTorrent tripwires throw rather than work.
+
+**Only `img/`, `Scripts/` and `Styles/` are in the image**, because the Host's web root is the
+site SOURCE tree - serving it wholesale would publish `Web.config` and every `.cs` file. The
+check that the image carries no source replaced an HTTP probe for `/Web.config` that turned out
+to measure nothing: ASP.NET Core's static file middleware refuses unknown content types, so that
+URL answers 404 whether the whole tree is served or none of it is. Serving the entire web root
+on purpose - a positive control - passed, which is how the check was found to be worthless.
+
+`ZK_HOST_URLS` sets the bind address, and is read **only when serving**: honouring it during the
+harness checks would move the server without moving what they ask for.
+
+
 What is still blocked, in the order it has to be unblocked:
 
 1. **EF6.** `ZkDataContext` and 117 migrations. EF Core is a rewrite of the data layer,
    not a retarget, and everything else waits behind it. Measured in
    `ZkData/EFCORE-MIGRATION.md`, along with the two blockers already cleared.
-2. **`System.Drawing.Common`** - the imaging types only. `Bitmap`, `Graphics`, `Image`
+2. ~~**`System.Drawing.Common`**~~ - **done for the website** (2026-09-25); what is left is
+   `ZeroKLobby`, which is WinForms and not part of this port. The original note follows.
+   **`System.Drawing.Common`** - the imaging types only. `Bitmap`, `Graphics`, `Image`
    and friends throw `PlatformNotSupportedException` off Windows since .NET 7. The
    geometry types (`Point`, `Size`, `Rectangle`, `Color`) are in
    `System.Drawing.Primitives`, are part of the .NET 9 shared framework and are **not** a
@@ -260,10 +334,12 @@ What is still blocked, in the order it has to be unblocked:
    `Shared/PlasmaShared/IMAGING-MIGRATION.md`.
 3. **Server-side WCF.** The two `.svc` endpoints above. CoreWCF, or replace them and ship
    updated clients first.
-4. **A mono build still needs one workaround**, so it is not CI-able as a Linux check yet:
-   `ZkData.MissionUpdater.UpdateMission` hits a `System.IO.Compression` facade version
-   conflict under mono 6.12. That is a mono artifact rather than a .NET 9 blocker, but it
-   is why there is no Linux compile check of the website in CI.
+4. ~~**A mono build still needs one workaround**, so it is not CI-able as a Linux check.~~
+   **Stale on both counts.** The workaround exists - `tools/build-website.sh` applies it to
+   its copy of the tree, because `ZkData.MissionUpdater.UpdateMission` uses `ZipFile.Open`
+   and trips a `System.IO.Compression` facade version conflict under mono 6.12 - and that
+   script has been running as a Linux compile check of the website in `test_database.yml`
+   for some time. The note simply outlived the work.
 
 ## Related work in progress
 
