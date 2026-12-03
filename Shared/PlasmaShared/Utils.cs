@@ -41,10 +41,6 @@ namespace PlasmaShared
             return d == floored ? d : floored.AddMinutes(1);
         }
 
-        public static IEnumerable<Indexed<T>> ToIndexedList<T>(this IEnumerable<T> enumeration)
-        {
-            return enumeration.Select((x, i) => new Indexed<T>(x, i));
-        }
 
         public static IEnumerable<TSource> DistinctBy<TSource, TKey>(this IEnumerable<TSource> source, Func<TSource, TKey> keySelector)
         {
@@ -362,19 +358,6 @@ namespace PlasmaShared
             return Math.Max(min, Math.Min(max, value));
         }
 
-        public static byte[] Decompress(this byte[] data)
-        {
-            using (var compressedStream = new MemoryStream(data))
-            using (var zipStream = new GZipStream(compressedStream, CompressionMode.Decompress))
-            using (var resultStream = new MemoryStream())
-            {
-                var buffer = new byte[4096];
-                int read;
-                while ((read = zipStream.Read(buffer, 0, buffer.Length)) > 0) resultStream.Write(buffer, 0, read);
-                return resultStream.ToArray();
-            }
-        }
-
 
 
         public static string GetAlternativeDirectoryName(string to)
@@ -428,11 +411,6 @@ namespace PlasmaShared
             return Glue(args, 0);
         }
 
-        public static string[] Lines(this string source)
-        {
-            if (source == null) return new string[] { };
-            else return source.Replace("\r\n", "\n").Split('\n');
-        }
 
         public static IEnumerable<string> SplitEvery(this string s, int length)
         {
@@ -460,18 +438,7 @@ namespace PlasmaShared
             return ((double)bytes / 1024 / 1024 / 1024).ToString("F2") + "G";
         }
 
-        public static string PrintTimeRemaining(long secs)
-        {
-            if (secs <= 0) return "";
-            if (secs < 60) return String.Format("{0}s", secs);
-            if (secs < 3600) return String.Format("{0}m {1}s", secs / 60, secs % 60);
-            return String.Format("{0}h {1}m {2}s", secs / 3600, secs / 60 % 60, secs % 60);
-        }
-
-        public static string PrintTimeRemaining(this TimeSpan timeSpan)
-        {
-            return PrintTimeRemaining((int)timeSpan.TotalSeconds);
-        }
+        // PrintTimeRemaining moved to Utils.Enumerable.cs, which the .NET 9 port links.
 
         public static void RaiseAsyncEvent<T>(this EventHandler<T> e, object o, T args) where T : EventArgs
         {
@@ -939,17 +906,5 @@ namespace PlasmaShared
                 }
             }
         }        
-    }
-
-    public struct Indexed<T>
-    {
-        public readonly T Item;
-        public readonly int Index;
-
-        public Indexed(T item, int index)
-        {
-            Item = item;
-            Index = index;
-        }
     }
 }

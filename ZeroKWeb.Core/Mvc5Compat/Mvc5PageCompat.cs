@@ -27,6 +27,22 @@ namespace ZeroKWeb.Compat
         /// </summary>
         public Mvc5Request Request => new Mvc5Request(Context.Request);
 
+        /// <summary>
+        /// MVC 5's Ajax helper. 18 views use it; see Mvc5Compat/AjaxCompat.cs.
+        ///
+        /// The url helper comes from THIS page's ViewContext rather than from Global.UrlHelper(),
+        /// which builds one from the ambient request. Two reasons, and the second is the one that
+        /// bit: a view already has the ActionContext its links should resolve against, so going
+        /// through the ambient is a longer way round to the same answer; and Global.UrlHelper()
+        /// returns null when nothing has called Global.Configure - which is every harness - so
+        /// the first component that rendered an Ajax form died on an ArgumentNullException from
+        /// inside UrlHelperExtensions rather than doing anything useful.
+        /// </summary>
+        public Mvc5AjaxHelper Ajax => new Mvc5AjaxHelper(
+            (Context?.RequestServices?.GetService(typeof(Microsoft.AspNetCore.Mvc.Routing.IUrlHelperFactory))
+                as Microsoft.AspNetCore.Mvc.Routing.IUrlHelperFactory)?.GetUrlHelper(ViewContext),
+            Output);
+
         public Mvc5Server Server => new Mvc5Server(
             Context.RequestServices.GetService(typeof(Microsoft.AspNetCore.Hosting.IWebHostEnvironment))
                 as Microsoft.AspNetCore.Hosting.IWebHostEnvironment);
@@ -50,7 +66,14 @@ namespace ZeroKWeb.Compat
         /// this code is never a child. Always false is the faithful answer, not a stub - but
         /// it is a judgement about behaviour rather than a translation, so it is written here
         /// where it can be argued with rather than buried in a view.
+        ///
+        /// **Why the name has Compat on the end.** In MVC 5 this is a PROPERTY, and C# has no
+        /// extension properties - the wall Server.MapPath, Request.Params and Request.Url all
+        /// hit. The usual answer, an extension method of the same name, does not work here
+        /// either: a member always beats an extension method, so `ViewContext.IsChildAction()`
+        /// on MVC 5 would try to invoke a bool. Hence a name neither stack already has, with a
+        /// twin in Zero-K.info/AppCode/ViewContextCompat.cs that forwards to the real property.
         /// </summary>
-        public static bool IsChildAction(this ViewContext context) => false;
+        public static bool IsChildActionCompat(this ViewContext context) => false;
     }
 }

@@ -18,3 +18,21 @@ namespace System.Data.Entity.Infrastructure { internal static class DeadUsingMar
 // second.
 namespace System.Data.Entity.SqlServer { internal static class DeadUsingMarker { } }
 namespace System.Web.Routing { internal static class DeadUsingMarker { } }
+
+// Dead in MissionsController, checked by what the file uses rather than by counting the name:
+// no HtmlTextWriter, no Page, nothing else from WebForms. It names the namespace once and then
+// never touches it.
+namespace System.Web.UI { internal static class DeadUsingMarker { } }
+
+// Dead in MapsController, checked by what the file uses rather than by counting the name: no
+// JavaScriptSerializer, no ScriptIgnore, nothing else from it. The controller serialises with
+// XmlSerializer and Newtonsoft, both of which it names elsewhere.
+namespace System.Web.Script.Serialization { internal static class DeadUsingMarker { } }
+
+// Dead in SpotlightHandler, checked by what the file uses rather than by counting the name: the
+// one cached thing goes through the site's own MemCache, not System.Web's Cache.
+namespace System.Web.Caching { internal static class DeadUsingMarker { } }
+
+// Dead in EnginesController, checked by what the file uses rather than by counting the name:
+// no SortDirection, no Unit, nothing else from WebForms' control library.
+namespace System.Web.UI.WebControls { internal static class DeadUsingMarker { } }

@@ -17,7 +17,6 @@ namespace ZkData
             get { return mode; }
             set { SetMode(value);}
         }
-        public static string SpringieDataDir { get; set; } = @"c:\projekty\springie_spring"; // todo hack solve
 
         static GlobalConst()
         {
@@ -95,7 +94,6 @@ namespace ZkData
         public static string BaseImageUrl;
         public static string BaseSiteUrl;
 
-        public const string SpringfilesBaseUrl = "https://springfiles.springrts.com/";
 
         public static string DefaultZkTag => Mode == ModeType.Live ? "zk:stable" : "zk:test";
         public static string DefaultChobbyTag => Mode == ModeType.Live ? "zkmenu:stable" : "zkmenu:test";
@@ -121,16 +119,12 @@ namespace ZkData
         public const double EloWeightLearnFactor = 10;
         public const double EloWeightMalusFactor = -80;
 
-        public const string SessionTokenVariable = "asmallcake";
 
         public const string MissionScriptFileName = "_missionScript.txt";
         public const string MissionSlotsFileName = "_missionSlots.xml";
 
 
-        public const string ModeratorChannel = "zkadmin";
-        public const string Top20Channel = "zktop20";
-        public const string UserLogChannel = "zklog";
-        public const string CoreChannel = "zkcore";
+        // The four channel names moved to GlobalConst.Portable.cs, which the .NET 9 port links.
         
 
         public const int VictoryPointDecay = 1;
@@ -139,12 +133,6 @@ namespace ZkData
         public const double PlanetWarsAttackerMetal = 100;
         public const double PlanetWarsDefenderMetal = 100;
         public const double InfluencePerTech = 1;
-        public const double InfluenceToLosePlanet = 10;
-        public const double DropshipsForFullWarpIPGain = 10;
-        public const double SelfDestructRefund = 0.5;
-        public const double BomberKillStructureChance = 0.1;
-        public const double BomberKillIpChance = 1.2;
-        public const double BomberKillIpAmount = 1;
         public const double StructureIngameDisableTimeMult = 2;
         public const int AttackPointsForVictory = 2;
         public const int AttackPointsForDefeat = 1;
@@ -156,14 +144,10 @@ namespace ZkData
 
         public const bool VpnCheckEnabled = true; 
 
-        public const double EurosToKudos = 10.0;
-        public const string TeamEmail = "Zero-K team <team@zero-k.info>";
 
 
-        public const bool OnlyAdminsSeePostVoters = false;
         public const int PlanetWarsMinutesToAttackIfNoOption = 2;
         public const int PlanetWarsDropshipsStayForMinutes = 2*60;
-        public const int PlanetWarsMaxTeamsize = 4;
         public const double PlanetWarsDefenderWinKillCcMultiplier = 0.2;
         public const double PlanetWarsAttackerWinLoseCcMultiplier = 0.5;
 
@@ -214,9 +198,6 @@ namespace ZkData
         public static string UnitSyncEngine = "unitsync";
 
 
-        public static DateTime SteamRelease = new DateTime(2018, 4, 27, 8, 0, 0, DateTimeKind.Utc);
-        public static bool IsLongAfterSteam => DateTime.UtcNow.Subtract(SteamRelease).TotalDays > 14;
-        public static bool IsAfterSteam => DateTime.UtcNow.Subtract(SteamRelease).TotalMilliseconds > 0;
 
     }
 

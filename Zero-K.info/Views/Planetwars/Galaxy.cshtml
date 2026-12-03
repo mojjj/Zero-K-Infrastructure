@@ -15,7 +15,12 @@
 
 	// Once, not once per planet. The loop below used to call GetPlanetBattles(p) for every
 	// planet in the galaxy, and each of those calls walked the server's whole battle list.
-	var pwBattles = Global.LobbyApi.GetPlanetWarsBattles();
+	//
+	// Guarded because hoisting it changed WHEN the lobby server is needed: the per-planet call
+	// only ran if the galaxy had planets, and this runs always. Global.LobbyApi is never null in
+	// production, so this changes nothing there; it is the same guard PlanetwarsEventCreator
+	// already uses, and it lets the page render without battle overlays instead of failing.
+	var pwBattles = Global.LobbyApi?.GetPlanetWarsBattles() ?? new List<ZkLobbyServer.PlanetBattleInfo>();
 	
 }
 

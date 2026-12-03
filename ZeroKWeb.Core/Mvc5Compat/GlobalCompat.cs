@@ -43,6 +43,13 @@ namespace ZeroKWeb
 
         private static HttpContext Context => accessor?.HttpContext;
 
+        /// <summary>
+        /// The same request, for the System.Web.HttpContext.Current shim next door. Exposed
+        /// rather than duplicating the accessor, so there is one place that knows where the
+        /// ambient request comes from.
+        /// </summary>
+        public static HttpContext AmbientHttpContext => Context;
+
         public static Account Account => Context?.Items != null && Context.Items.TryGetValue(AccountItemKey, out var a)
             ? a as Account
             : null;
@@ -110,8 +117,98 @@ namespace ZeroKWeb
         /// </summary>
         public static ForumPostIndexer ForumPostIndexer { get; } = new ForumPostIndexer();
 
+        /// <summary>
+        /// The parsed-BBCode cache. The real Global constructs one at application start; nothing
+        /// starts an application here, so it is created on first use. It is a plain dictionary
+        /// keyed by post id and edit time, so an empty one behaves exactly like a cold one.
+        /// </summary>
+        public static ForumPostCache ForumPostCache { get; } = new ForumPostCache();
+
+        /// <summary>
+        /// MVC 5's Global.MapPath, which resolved a ~/ path against the site root. The same answer
+        /// Mvc5Server.MapPath gives a view; this is for linked code that has no view to ask.
+        /// IncludeFile and IncludeWiki read files from disk through it.
+        /// </summary>
+        public static string MapPath(string virtualPath)
+        {
+            var environment = Context?.RequestServices?.GetService(
+                typeof(Microsoft.AspNetCore.Hosting.IWebHostEnvironment)) as Microsoft.AspNetCore.Hosting.IWebHostEnvironment;
+            var root = environment?.WebRootPath ?? System.IO.Directory.GetCurrentDirectory();
+            return System.IO.Path.Combine(root, (virtualPath ?? "").TrimStart('~', '/', '\\').Replace('/', System.IO.Path.DirectorySeparatorChar));
+        }
+
         // Session is opt-in in ASP.NET Core and the ported application has not decided about
         // it yet. False is what an unconfigured request would answer anyway.
         public static bool IsWebLobbyAccess => false;
+
+        /// <summary>
+        /// The map registrar. A tripwire - see Mvc5Compat/AutoRegistratorCompat.cs for why it is
+        /// one rather than a shim, and which single action reaches for it.
+        /// </summary>
+        public static global::AutoRegistrator.AutoRegistrator AutoRegistrator
+            => new global::AutoRegistrator.AutoRegistrator();
+
+        /// <summary>The Steam depot builder - see Mvc5Compat/AutoRegistratorCompat.cs.</summary>
+        public static global::AutoRegistrator.SteamDepotGenerator SteamDepotGenerator
+            => new global::AutoRegistrator.SteamDepotGenerator();
+
+        private static readonly object awardCalculatorLock = new object();
+        private static AwardCalculator awardCalculator;
+
+        /// <summary>
+        /// The monthly awards table, recomputed on a 30-minute timer.
+        ///
+        /// <c>AwardCalculator</c> itself is LINKED from Zero-K.info/AppCode/LadderCalculator.cs
+        /// and compiles unmodified on both stacks - its three suspicious usings
+        /// (EntityFramework.Extensions, ZkLobbyServer, Ratings) turn out to be dead, checked by
+        /// what the file uses rather than by counting the name. It needed one production edit,
+        /// <c>Database.CommandTimeout</c> to <c>SetCommandTimeoutCompat</c>, which is the
+        /// extension-property move DbCompat already exists for.
+        ///
+        /// One behaviour difference, deliberate and named: MVC 5 builds this in
+        /// Application_Start and calls RecomputeNow() there, so the site does not finish
+        /// starting until a 600-second-timeout query has run. Here it is built on first use.
+        /// The first visitor to /Ladders waits for that query instead of the process doing so,
+        /// and every visitor after either one sees the same table. The port has no
+        /// Application_Start to put it in, and a host that blocks on the database before it can
+        /// serve a page is not a property worth carrying over.
+        /// </summary>
+        public static AwardCalculator AwardCalculator
+        {
+            get
+            {
+                if (awardCalculator != null) return awardCalculator;
+                lock (awardCalculatorLock)
+                {
+                    if (awardCalculator == null)
+                    {
+                        var created = new AwardCalculator();
+                        created.RecomputeNow();
+                        awardCalculator = created;
+                    }
+                }
+                return awardCalculator;
+            }
+        }
+
+        /// <summary>
+        /// The site's own AjaxOptions factory, copied from Zero-K.info/AppCode/Global.cs rather
+        /// than linked - that file needs System.Web and cannot compile here. Sixteen of the
+        /// eighteen Ajax views go through it, so the two strings below decide most of the site's
+        /// AJAX markup and are duplicated literals that can drift.
+        ///
+        /// Duplicated rather than split out because splitting Global.cs is a production edit with
+        /// a much wider blast radius than this one type; when Global.cs is ported, this goes.
+        /// </summary>
+        public static System.Web.Mvc.Ajax.AjaxOptions GetAjaxOptions(string targetID, bool updateHistory = true)
+        {
+            var ret = new System.Web.Mvc.Ajax.AjaxOptions
+            {
+                UpdateTargetId = targetID,
+                OnComplete = string.Format("GlobalPageInit($('#{0}'))", targetID),
+            };
+            if (updateHistory) ret.OnSuccess = string.Format("ReplaceHistory($('#{0}').find('form').serialize())", targetID);
+            return ret;
+        }
     }
 }

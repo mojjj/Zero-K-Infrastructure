@@ -40,14 +40,9 @@ namespace System.Web.Mvc
             return new MvcHtmlString(new ForumWikiParser().TranslateToHtml(str, helper));
         }
 
-        public static MvcHtmlString BBCodeCached(this HtmlHelper helper, ForumPost post) {
-            return Global.ForumPostCache.GetCachedHtml(post, helper);
-        }
 
-        public static MvcHtmlString BBCodeCached(this HtmlHelper helper, News news)
-        {
-            return Global.ForumPostCache.GetCachedHtml(news, helper);
-        }
+
+
 
 
         /// <summary>
@@ -69,77 +64,14 @@ namespace System.Web.Mvc
             return new MvcHtmlString(sb.ToString());
         }
 
-        public static IEnumerable<SelectListItem> GetFactionItems(this HtmlHelper html, int factionID, Expression<Func<Faction, bool>> filter = null) {
-            var ret = new ZkDataContext().Factions.AsQueryable().Where(x => !x.IsDeleted);
-            if (filter != null) ret = ret.Where(filter);
-            return ret.Select(x => new SelectListItem { Text = x.Name, Value = x.FactionID.ToString(), Selected = x.FactionID == factionID });
-        }
-
-        public static MvcHtmlString IncludeFile(this HtmlHelper helper, string name) {
-            if (name.StartsWith("http://") || name.StartsWith("https://")) {
-                var ret = new WebClient().DownloadString(name);
-                return new MvcHtmlString(ret);
-            }
-            else {
-                var path = Global.MapPath(name);
-                return new MvcHtmlString(File.ReadAllText(path));
-            }
-        }
 
 
-        public static MvcHtmlString IncludeWiki(this HtmlHelper helper, string node) {
-            var post = new ZkDataContext().ForumThreads.FirstOrDefault(x => x.WikiKey == node)?.ForumPosts.OrderBy(x => x.ForumPostID).FirstOrDefault();
-            if (post == null) return null;
-            return Global.ForumPostCache.GetCachedHtml(post, helper);
-        }
 
-        /// <summary>
-        ///     <para>Returns an appropriately formatted link with thread title and mail icon for a thread</para>
-        ///     <para>(e.g. bold = posted in; italics = new; grey icon = already read)</para>
-        /// </summary>
-        /// <param name="thread">The thread to print</param>
-        /// <returns></returns>
-        public static MvcHtmlString Print(this HtmlHelper helper, ForumThread thread) {
-            var url = Global.UrlHelper();
 
-            ForumThreadLastRead lastRead = null;
-            ForumLastRead lastReadForum = null;
-            DateTime? lastTime = null;
-            if (Global.Account != null)
-            {
-                lastRead = Global.Account.ForumThreadLastReads.FirstOrDefault(x => x.ForumThreadID == thread.ForumThreadID);
-                lastReadForum = Global.Account.ForumLastReads.FirstOrDefault(x => x.ForumCategoryID == thread.ForumCategoryID);
-                if (lastReadForum != null) lastTime = lastReadForum.LastRead;
-            }
-            if (lastRead != null && (lastTime == null || lastRead.LastRead > lastTime)) lastTime = lastRead.LastRead;
-            ForumPost post = null;
-            if (lastTime != null) post = thread.ForumPosts.FirstOrDefault(x => x.Created > lastTime);
-            int page = post != null ? ZeroKWeb.Controllers.ForumController.GetPostPage(post) : (thread.PostCount-1)/GlobalConst.ForumPostsPerPage;
 
-            string link;
-            if (page > 0) link = url.Action("Thread", "Forum", new { id = thread.ForumThreadID, page = page});
-            else link = url.Action("Thread", "Forum", new { id = thread.ForumThreadID });
-            link = string.Format("<a href='{0}' title='$thread${1}' style='word-break:break-all;'>", link, thread.ForumThreadID);
 
-            string format;
 
-            if (lastTime == null) format = "<span>{0}<img src='/img/mail/mail-unread.png' height='15' /><i>{1}</i></a></span>";
-            else {
-                if (lastTime >= thread.LastPost) format = "<span>{0}<img src='/img/mail/mail-read.png' height='15' />{1}</a></span>";
-                else {
-                    if (lastRead != null && lastRead.LastPosted != null) format = "<span>{0}<img src='/img/mail/mail-new.png' height='15' /><b>{1}</b></a></span>";
-                    else format = "<span>{0}<img src='/img/mail/mail-unread.png' height='15' />{1}</a></span>";
-                }
-            }
 
-            string title = HttpUtility.HtmlEncode(thread.Title);
-            if (!string.IsNullOrEmpty(thread.WikiKey))
-            {
-                title = string.Format("<span style='color:lightblue'>[{0}]</span> {1}", thread.WikiKey, title);
-            }
-
-            return new MvcHtmlString(string.Format(format, link, title));
-        }
 
         /// <summary>
         /// Returns an appropriately formatted link with username and relevant user icons leading to an account page
@@ -206,11 +138,7 @@ namespace System.Web.Mvc
             return new MvcHtmlString($"<span nicetitle=\"{dateTime}\">{dateTime.ToAgoString()}</span>");    
         }
 
-        public static MvcHtmlString PrintSeconds(this HtmlHelper helper, int? seconds)
-        {
-            if (seconds != null) return new MvcHtmlString($"<span nicetitle=\"{seconds}\">{TimeSpan.FromSeconds(seconds.Value).ToNiceString()}</span>");
-            else return new MvcHtmlString("");
-        }
+
 
         /// <summary>
         /// <para>Returns an appropriately formatted link with battle ID, player count, map and icons leading to the battle page</para>
@@ -510,55 +438,13 @@ namespace System.Web.Mvc
                                                 rt.Name + "&nbsp"));
         }
 
-        /// <summary>
-        /// Returns the printed <see cref="Account"/>s that hold specified <see cref="RoleType"/> in the <see cref="Faction"/>
-        /// </summary>
-        /// <param name="rt">The <see cref="RoleType"/> whose holders should be printed</param>
-        /// <param name="f">The <see cref="Faction"/> whose role holders should be printed</param>
-        public static MvcHtmlString PrintFactionRoleHolders(this HtmlHelper helper, RoleType rt, Faction f) {
-            List<MvcHtmlString> holders = new List<MvcHtmlString>();
-            foreach (AccountRole acc in rt.AccountRoles.Where(x=>x.Account.FactionID == f.FactionID)) 
-            {
-                holders.Add(PrintAccount(helper, acc.Account));
-            }
-            return new MvcHtmlString(String.Join(", ", holders));
-        }
 
-        /// <summary>
-        /// Returns the printed <see cref="Account"/>s that hold specified <see cref="RoleType"/> in the <see cref="Clan"/>
-        /// </summary>
-        /// <param name="rt">The <see cref="RoleType"/> whose holders should be printed</param>
-        /// <param name="c">The <see cref="Clan"/> whose role holders should be printed</param>
-        public static MvcHtmlString PrintClanRoleHolders(this HtmlHelper helper, RoleType rt, Clan c)
-        {
-            List<MvcHtmlString> holders = new List<MvcHtmlString>();
-            foreach (AccountRole acc in rt.AccountRoles.Where(x => x.Account.ClanID == c.ClanID))
-            {
-                holders.Add(PrintAccount(helper, acc.Account));
-            }
-            return new MvcHtmlString(String.Join(", ", holders));
-        }
 
-        public static MvcHtmlString PrintSpringLink(this HtmlHelper helper, string link) {
-           return new MvcHtmlString(string.Format("javascript:SendLobbyCommand('{0}');void(0);",link));
-        }
 
-        /// <summary>
-        /// Returns a colored string that says whether the specified <see cref="PlanetStructure"/> is ACTIVE, DISABLED or POWERING
-        /// </summary>
-        /// <param name="s">The <see cref="PlanetStructure"/> whose status should be printed</param>
-        public static MvcHtmlString PrintStructureState(this HtmlHelper helper, PlanetStructure s) {
-            var url = Global.UrlHelper();
-            var state = "";
-            if (!s.IsActive) {
-                if (s.ActivationTurnCounter == null) state = "<span style='color:red'>DISABLED</span>";
-                if (s.ActivationTurnCounter >= 0) {
-                    state = string.Format(" <span style='color:orange'>POWERING {0} turns left</span>", (s.TurnsToActivateOverride ?? s.StructureType.TurnsToActivate) - s.ActivationTurnCounter);
-                }
-            }
-            else state = "<span style='color:green'>ACTIVE</span>";
-            return new MvcHtmlString(state);
-        }
+
+
+
+
 
         /// <summary>
         /// Prints a PlanetWars <see cref="StructureType"/> with tooltip
@@ -596,65 +482,9 @@ namespace System.Web.Mvc
             else return null;
         }
 
-        /// <summary>
-        /// Returns the sum of the + and - votes on all the specified <see cref="Account"/>'s forum posts
-        /// </summary>
-        public static MvcHtmlString PrintTotalPostRating(this HtmlHelper helper, Account account)
-        {
-            return new MvcHtmlString(string.Format("{0} / {1}",
-                    string.Format("<font color='LawnGreen'>+{0}</font>", account.ForumTotalUpvotes),
-                    string.Format("<font color='Tomato'>-{0}</font>", account.ForumTotalDownvotes)
-                    ));
-        }
 
-        /// <summary>
-        ///     <para>Returns the sum of the + and - votes on the specified <see cref="ForumPost"/></para>
-        ///     <para>The + and - numbers serve as links to vote on the post</para>
-        ///     <para>Also includes a link to cancel an existing vote</para>
-        ///     <para>The tooltip displays the people who voted for each option</para>
-        /// </summary>
-        /// <param name="blockPost">Removes the vote links; is true if the viewer's <see cref="Account"/> is banned or has too many net downvotes</param>
-        public static MvcHtmlString PrintPostRating(this HtmlHelper helper, ForumPost post, bool blockPost = false) {
-            var url = Global.UrlHelper();
-            bool noLink = (Global.Account == null || Global.AccountID == post.AuthorAccountID || Global.Account.Level < GlobalConst.MinLevelForForumVote || Global.Account.VotesAvailable <= 0 || blockPost);
-            AccountForumVote previousVote = post.AccountForumVotes.SingleOrDefault(x => x.AccountID == Global.AccountID);
-            bool upvoted = (previousVote != null && previousVote.Vote > 0);
-            bool downvoted = (previousVote != null && previousVote.Vote < 0);
-            bool votersVisible = (!GlobalConst.OnlyAdminsSeePostVoters || (Global.Account?.AdminLevel >= AdminLevel.Moderator));
-            /*
-            return new MvcHtmlString(string.Format("<input type='' name='upvote' value='{3}{0}{4}' title='Upvote'> / <input type='submit' name='downvote' value='{5}{1}{6}'> {2}",
-                    string.Format("<font {0}>+{1}</font>", post.Upvotes > 0 ? "color='LawnGreen'" : "", post.Upvotes),
-                    string.Format("<font {0}>-{1}</font>", post.Downvotes > 0 ? "color='Tomato'" : "", post.Downvotes),
-                    previousVote != null ? string.Format("(<input type='submit' name='clearvote' value='clear'>)") : "",
-                    upvoted ? "<strong>" : "",
-                    upvoted ? "</strong>" : "",
-                    downvoted ? "<strong>" : "",
-                    downvoted ? "</strong>" : ""));
-            */
 
-            string upvote = string.Format("<{0} nicetitle='{1}'>{2}{3}{4}{5}",
-                !noLink? string.Format("a href='{0}'", url.Action("VotePost", "Forum", new { forumPostID = post.ForumPostID, delta = 1 })) : "span",
-                votersVisible? string.Format("$forumVotes${0}", post.ForumPostID) : "Upvote",
-                upvoted ? "<strong>" : "",
-                string.Format("<font {0}>+{1}</font>", post.Upvotes > 0 ? "color='LawnGreen'" : "", post.Upvotes),
-                upvoted ? "</strong>" : "",
-                !noLink? "</a>" : "</span>"
-            );
-            string downvote = string.Format("<{0} nicetitle='{1}'>{2}{3}{4}{5}",
-                !noLink? string.Format("a href='{0}'", url.Action("VotePost", "Forum", new { forumPostID = post.ForumPostID, delta = -1 })) : "span",
-                votersVisible? string.Format("$forumVotes${0}", post.ForumPostID) : "Downvote",
-                downvoted ? "<strong>" : "",
-                string.Format("<font {0}>-{1}</font>", post.Downvotes > 0 ? "color='Tomato'" : "", post.Downvotes),
-                downvoted ? "</strong>" : "",
-                !noLink? "</a>" : "</span>"
-            );
 
-            return new MvcHtmlString(string.Format("{0} / {1} {2}",
-                    upvote,
-                    downvote,
-                    previousVote != null ? string.Format("(<a href='{0}'>cancel</a>)", url.Action("CancelVotePost", "Forum", new {forumPostID = post.ForumPostID})) : ""
-                    ));
-        }
 
         public static MvcHtmlString PrintMediaWikiEdit(this HtmlHelper helper, MediaWikiRecentChanges.MediaWikiEdit edit)
         {
@@ -664,29 +494,7 @@ namespace System.Web.Mvc
         }
 
 
-        public static MvcHtmlString PrintRankProgress(this HtmlHelper helper, Account account)
-        {
-            var ratio =  Ratings.Ranks.GetRankProgress(account);
-            int percentage = (int)Math.Round(ratio * 100);
-            var progressText = string.Format("Progress to the next rank: {0}%", percentage);
-            if (percentage >= 100)
-            {
-                if (Ratings.Ranks.ValidateRank(account.Rank + 1))
-                {
-                    progressText = "Rank up on next victory!";
-                }
-                else if (Global.IsAccountAuthorized && Global.AccountID == account.AccountID)
-                {
-                    progressText = "Congratulations, you are officially the best Zero-K player!";
-                }
-                else
-                {
-                    progressText = account.Name + " is officially the best Zero-K player.";
-                }
-            }
-            var str = new MvcHtmlString(string.Format("Current rank: <img src='/img/ranks/{0}_{1}.png'  class='icon16' alt='rank' /> {2} <br /> <br /> {3}<br /> <br />Win more games to improve your rank!", account.GetIconLevel(), account.Rank, Ratings.Ranks.RankNames[account.Rank], progressText));
-            return str;
-        }
+
 
         /// <summary>
         /// <para>Converts strings preceded with an @ to a printed <see cref="Account"/>, <see cref="SpringBattle"/>, etc. as appropriate</para>
@@ -827,11 +635,6 @@ namespace System.Web.Mvc
         }
         
 
-        public static Account CurrentAccount(this ZkDataContext db)
-        {
-            if (Global.AccountID > 0 && Global.IsAccountAuthorized) return db.Accounts.Find(Global.AccountID);
-            else return null;
-        }
 
     }
 }

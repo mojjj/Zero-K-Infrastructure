@@ -67,7 +67,6 @@
     <Compile Include="AppCode\DosProtector.cs" />
     <Compile Include="AppCode\ForumPostCache.cs" />
     <Compile Include="AppCode\ForumPostIndexer.cs" />
-    <Compile Include="AppCode\HelperPage.cs" />
     <Compile Include="AppCode\LadderCalculator.cs" />
     <Compile Include="AppCode\MemCache.cs" />
     <Compile Include="AppCode\NullTempDataProvider.cs" />
@@ -76,6 +75,7 @@
     <Compile Include="AppCode\UniGrid\Col.cs" />
     <Compile Include="AppCode\UniGrid\HCol.cs" />
     <Compile Include="AppCode\UniGrid\IUniGrid.cs" />
+    <Compile Include="AppCode\UniGrid\GridColumnModel.cs" />
     <Compile Include="AppCode\UniGrid\IUniGridCol.cs" />
     <Compile Include="AppCode\UniGrid\UniGrid.cs" />
     <Compile Include="AppCode\UniGrid\UniGridCol.cs" />
@@ -146,6 +146,12 @@
     <Compile Include="AppCode\GalaxyMapGeometry.cs" />
     <Compile Include="AppCode\HtmlHelperExtensions.cs" />
     <Compile Include="AppCode\HttpCompat.cs" />
+    <Compile Include="AppCode\HtmlCompat.cs" />
+    <Compile Include="AppCode\ControllerCompat.cs" />
+    <Compile Include="AppCode\ViewContextCompat.cs" />
+    <Compile Include="AppCode\SteamOpenId.cs" />
+    <Compile Include="AppCode\AuthCookieCompat.cs" />
+    <Compile Include="AppCode\SteamOpenIdResult.cs" />
     <Compile Include="AppCode\HtmlHelperExtensions.Portable.cs" />
     <Compile Include="AppCode\JsonRequest.cs" />
     <Compile Include="AppCode\NoCache.cs" />
@@ -161,6 +167,7 @@
     <Compile Include="Controllers\MyController.cs" />
     <Compile Include="Controllers\NewsController.cs" />
     <Compile Include="Controllers\PlanetwarsController.cs" />
+    <Compile Include="Controllers\PlanetwarsController.Imaging.cs" />
     <Compile Include="Controllers\PollController.cs" />
     <Compile Include="Controllers\StaticController.cs" />
     <Compile Include="Controllers\UsersController.cs" />
@@ -175,6 +182,7 @@
       <DependentUpon>MissionService.svc</DependentUpon>
     </Compile>
     <Compile Include="AppCode\PlasmaServer.cs" />
+    <Compile Include="AppCode\PlasmaServer.Portable.cs" />
     <Compile Include="Properties\AssemblyInfo.cs" />
     <Compile Include="Controllers\PostHistoryController.cs" />
   </ItemGroup>
@@ -245,7 +253,6 @@
     <Content Include="Views\Mods\GameModeEdit.cshtml" />
     <Content Include="Views\Mods\GameModesIndex.cshtml" />
     <Content Include="Views\Maps\PlanetImageSelect.cshtml" />
-    <Content Include="App_Code\GridHelpers.cshtml" />
     <Content Include="Img\fanart\zk_logo_alt.xcf" />
     <Content Include="Img\structures\defgrid.xcf" />
     <Content Include="Img\structures\superweapon.xcf" />

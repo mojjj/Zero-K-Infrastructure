@@ -76,12 +76,45 @@ build() {
         > "$out" 2>&1 && return 0 || return $?
 }
 
+# Before anything about the views: do the LINKED SOURCES compile?
+#
+# ZeroKWeb.Core cannot normally answer that. Its views carry declaration errors, so Roslyn binds
+# no method body in the project - including the bodies of every linked controller. A controller
+# with a CS0103 in a method still DECLARES its type, so a view's @model binds and the view is
+# reported as compiling, while ZeroKWeb.Render - which holds only working views, and therefore
+# binds bodies - cannot build at all.
+#
+# That is not hypothetical: four controllers were linked on the strength of a clean ZeroKWeb.Core
+# build and three of them did not compile. Building with NO views removes the declaration errors
+# and makes the linked C# report itself.
+#
+# CS5001 is expected and ignored: with no views there is no generated entry point.
+{
+    echo "<Project><ItemGroup>"
+    find Zero-K.info/Views -name '*.cshtml' | sort       | sed 's|/|\\|g; s|^|    <Content Remove="..\\|; s|$|" />|'
+    echo "</ItemGroup></Project>"
+} > "$PROPS"
+./tools/dotnet.sh build ZeroKWeb.Core/ZeroKWeb.Core.csproj -v q --nologo > "$WORK/sources.txt" 2>&1 || true
+rm -f "$PROPS"
+if grep -E 'error CS' "$WORK/sources.txt" | grep -qv 'CS5001'; then
+    echo "the LINKED SOURCES do not compile, so any view inventory would be meaningless:" >&2
+    grep -E 'error CS' "$WORK/sources.txt" | grep -v 'CS5001' | sed 's|/repo/||' | sort -u | head -20 >&2
+    exit 2
+fi
+
 build "" "$WORK/pass1.txt" && rc=0 || rc=$?
 
 # A build that failed for a reason this report cannot see - no SDK, a restore failure, a
 # broken csproj - yields zero view diagnostics, and zero diagnostics reads as a clean bill
 # of health. Refuse to report one.
-if [ "${rc:-0}" -ne 0 ] && ! grep -qE 'Zero-K\.info/Views/[^(]+\([0-9]+,[0-9]+\): error ' "$WORK/pass1.txt"; then
+#
+# CS5001 is excluded here for the same reason it is excluded above, and the exclusion became
+# necessary rather than tidy: once EVERY view compiled, a full build produced no view
+# diagnostics AND a non-zero exit, which is precisely the shape this guard was written to
+# catch. It was reporting success as an unclassifiable failure.
+if [ "${rc:-0}" -ne 0 ] \
+   && ! grep -qE 'Zero-K\.info/Views/[^(]+\([0-9]+,[0-9]+\): error ' "$WORK/pass1.txt" \
+   && grep -E 'error CS' "$WORK/pass1.txt" | grep -qv 'CS5001'; then
     echo "the build failed for a reason this report cannot classify:" >&2
     tail -20 "$WORK/pass1.txt" >&2
     exit 2
@@ -116,8 +149,12 @@ for ((i = 0; i < total; i += BATCH)); do
     # six builds and four minutes when a single body-level CS0246 tripped it - take the views
     # that reported the error out and re-run the remainder once. Those views keep the errors
     # they just reported; the rest get a compilation with nothing suppressing them.
+    # `|| true`, because grep exits 1 when it finds nothing and this script runs under
+    # `set -e -o pipefail`. A batch in which NO view has a declaration error - which is what
+    # progress eventually looks like - killed the whole run with no message at all. It did that
+    # the first time linking UniGrid made a batch come out clean.
     offenders=$(grep -oE 'Zero-K\.info/Views/[^(]+\([0-9]+,[0-9]+\): error CS(0246|0234)' "$WORK/batch.txt" \
-                | sed -E 's/\(.*//' | sort -u)
+                | sed -E 's/\(.*//' | sort -u || true)
     if [ -n "$offenders" ]; then
         echo "   $(echo "$offenders" | wc -l) view(s) reported a type error; re-running the rest without them" >&2
         remainder=$(comm -23 <(printf '%s\n' "${keep_arr[@]}" | sort) <(printf '%s\n' "$offenders" | sort))
@@ -141,18 +178,38 @@ text = pathlib.Path(sys.argv[1]).read_text()
 rebatched = set(pathlib.Path(sys.argv[2]).read_text().split())
 
 errors = collections.defaultdict(list)
-for m in re.finditer(r'[^\s(]*?(Zero-K\.info/Views/[^(]+)\((\d+),\d+\): error ([A-Z]+\d+): ([^[]+)', text):
+for m in re.finditer(r'[^\s(]*?((?:Zero-K\.info/Views|PortedViews)/[^(]+)\((\d+),\d+\): error ([A-Z]+\d+): ([^[]+)', text):
     errors[m.group(1)].append((m.group(3), m.group(4).strip()))
 
 views = sorted(str(p) for p in pathlib.Path("Zero-K.info/Views").rglob("*.cshtml"))
 
+# The port compiles these INSTEAD of the linked original at the same path. See
+# PortedViews/README.md. They are matched here rather than assumed: a copy whose original has
+# been renamed or deleted would otherwise sit in the build unnoticed.
+ported = sorted(str(q) for q in pathlib.Path("PortedViews").rglob("*.cshtml")) if pathlib.Path("PortedViews").exists() else []
+replaces = {q: "Zero-K.info/Views/" + str(pathlib.Path(q).relative_to("PortedViews")) for q in ported}
+orphans = sorted(q for q, original in replaces.items() if original not in views)
+diverged = {original for original in replaces.values() if original in views}
+
 RAZOR_LANGUAGE = {"RZ1002", "RZ1031"}
 UNPORTED = ("ZeroKWeb", "Controller", "AwardCalculator", "PwLadder")
 
+# MVC 5 child actions. ASP.NET Core removed them; ZeroKWeb.Core/Mvc5Compat/ChildActionCompat.cs
+# supplies signatures that THROW, so a view calling one compiles and then fails the moment it is
+# rendered. Counting those as "compiles" overstates how far the port is - TopMenu.cshtml and
+# CommentList.cshtml sat in that bucket while neither could actually render - so they get their
+# own, and it is the compiler that cannot see the difference, not the report.
+CHILD_ACTION = re.compile(r'\bHtml\s*\.\s*(Render)?Action\s*\(')
+
+def has_child_action(view):
+    return bool(CHILD_ACTION.search(pathlib.Path(view).read_text(encoding="utf-8-sig", errors="replace")))
+
 def classify(view):
+    if view in diverged:
+        return "diverged"
     found = errors.get(view, [])
     if not found:
-        return "compiles"
+        return "child-action" if has_child_action(view) else "compiles"
     codes = {c for c, _ in found}
     if codes & RAZOR_LANGUAGE:
         return "razor-language"
@@ -175,11 +232,16 @@ for view in views:
 # pass the error limit can silence. There should be none; say so loudly if there are.
 unverified = [v for v in buckets["compiles"] if v not in rebatched]
 
-order = ["compiles", "waiting-on-controllers", "razor-language", "other"]
+order = ["compiles", "diverged", "child-action", "waiting-on-controllers", "razor-language", "other"]
 print("# Razor views compiled against ASP.NET Core on .NET 9.")
 print("# GENERATED - run tools/view-port-report.sh --update.")
 print("#")
 print("# compiles               nothing stops this view today, verified in a small batch")
+print("# diverged              the port compiles its OWN copy under PortedViews/ instead;")
+print("#                        the original here is the MVC 5 one. See PortedViews/README.md.")
+print("# child-action           COMPILES BUT CANNOT RENDER - calls Html.Action/RenderAction,")
+print("#                        which ASP.NET Core removed; the shim throws. Needs a view")
+print("#                        component, and that rewrite does not compile on MVC 5.")
 print("# waiting-on-controllers names a type from the unported web project; blocked on it")
 print("# razor-language         Razor itself rejects it; needs rewriting regardless")
 print("# other                  a package reference or an MVC 5 API")
@@ -190,10 +252,28 @@ for name in order:
 if unverified:
     print("UNVERIFIED               %d" % len(unverified))
 print()
+# A PortedViews copy is compiled in EVERY batch, never removed, so a declaration error in one
+# would suppress method-body binding across the whole report and quietly empty every other
+# bucket. That has happened enough times in this port to be worth shouting about.
+ported_errors = {q: sorted({c for c, _ in errors[q]}) for q in ported if errors.get(q)}
+if orphans or ported_errors:
+    print()
+    for q in orphans:
+        print("ORPHAN                   %s replaces nothing" % q)
+    for q, codes in sorted(ported_errors.items()):
+        print("PORTED VIEW BROKEN       %s  [%s]" % (q, " ".join(codes)))
+
 for name in order:
     if name == "compiles":
         continue
     for view in buckets[name]:
+        if name == "diverged":
+            print("%-24s %s  -> PortedViews/%s" % (
+                name, view.replace("Zero-K.info/Views/", ""), view.replace("Zero-K.info/Views/", "")))
+            continue
+        if name == "child-action":
+            print("%-24s %s" % (name, view.replace("Zero-K.info/Views/", "")))
+            continue
         detail = sorted({c for c, _ in errors[view]})
         print("%-24s %s  [%s]" % (name, view.replace("Zero-K.info/Views/", ""), " ".join(detail)))
 PYEOF

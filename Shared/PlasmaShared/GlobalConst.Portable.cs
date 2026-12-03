@@ -1,4 +1,5 @@
-﻿using System.Collections.Generic;
+﻿using System;
+using System.Collections.Generic;
 namespace ZkData
 {
     /// <summary>
@@ -22,6 +23,20 @@ namespace ZkData
         /// <summary>Thresholds for PlanetWars eligibility. Pure constants, lifted here
         /// with the rating ones so the lobby protocol can compile without GlobalConst.cs.
         /// </summary>
+        /// <summary>Used by PayPalInterface, which Contributions/ContributionsIndex.cshtml
+        /// reaches for GetItemCode. Moved here rather than copied: both stacks compile
+        /// PlasmaShared, so one partial class still has one definition of each.</summary>
+        /// <summary>Read by Home/HomeIndex.cshtml, three times. Pure, so they belong here.</summary>
+        public static DateTime SteamRelease = new DateTime(2018, 4, 27, 8, 0, 0, DateTimeKind.Utc);
+        public static bool IsLongAfterSteam => DateTime.UtcNow.Subtract(SteamRelease).TotalDays > 14;
+        public static bool IsAfterSteam => DateTime.UtcNow.Subtract(SteamRelease).TotalMilliseconds > 0;
+
+        /// <summary>Used by ResourceLinkProvider, which MapsController.Detail calls.</summary>
+        public const string SpringfilesBaseUrl = "https://springfiles.springrts.com/";
+
+        public const double EurosToKudos = 10.0;
+        public const string TeamEmail = "Zero-K team <team@zero-k.info>";
+
         public const int MinPlanetWarsLevel = 5;
         public const int MinPlanetWarsElo = -1000;
 
@@ -44,10 +59,13 @@ namespace ZkData
         public const int MaxUsernameLength = 25;
         public const int MinDurationForElo = 60;
         public const int MinLevelForForumVote = 2;
+        // Beside MinLevelForForumVote, which was already here; PrintPostRating reads both.
+        public const bool OnlyAdminsSeePostVoters = false;
         public const double PlanetMetalPerTurn = 1;
         public const double PlanetWarsEnergyToMetalRatio = 0.0;
         public const double PlanetWarsMaximumIP = 100.0; //maximum IP on each planet
         public const double InfluenceToCapturePlanet = PlanetWarsMaximumIP / 2 + 0.1;
+        public const double InfluenceToLosePlanet = 10;   // its counterpart; was in the other half
         public const bool RequireWormholeToTravel = true;
         public static int SteamContributionJarID = 2;
         public const int WikiEditLevel = 20;
@@ -83,5 +101,36 @@ namespace ZkData
         public static string ZkDataContextConnectionString;
         public const int ForumPostsPerPage = 20;
         public const int MinNetKarmaToVote = -30;
-    }
+    
+        // Channel names. Plain strings with no dependencies; they were in GlobalConst.cs only
+        // because that is where they were written. LobbyController reads ModeratorChannel four
+        // times, and ChannelManager and ChatRelay read all four, so the port needs them here.
+        // The query/form key the game client puts a one-use lobby session token in, so a player
+        // arriving from the client is signed in without typing a password. Read by Global.asax on
+        // the Framework side and by Mvc5Compat/ZkAuthentication.cs on the port's.
+        // Where replays and other Springie data live on disk. A settable property with a
+        // hardcoded Windows default and a "todo hack solve" from whoever wrote it; ReplayStorage
+        // reads it, and moving it here is what lets that file be linked. The ninth thing found
+        // stranded in the half that needs WCF.
+        public static string SpringieDataDir { get; set; } = @"c:\projekty\springie_spring"; // todo hack solve
+
+        public const string SessionTokenVariable = "asmallcake";
+
+        public const string ModeratorChannel = "zkadmin";
+        public const string Top20Channel = "zktop20";
+        public const string UserLogChannel = "zklog";
+        public const string CoreChannel = "zkcore";
+
+
+        // PlanetWars balance numbers. Plain constants, read by PlanetwarsController and by
+        // Planet.cshtml; they were in GlobalConst.cs only because that is where they were
+        // written. Moving them is what lets that controller and that view compile.
+        public const double DropshipsForFullWarpIPGain = 10;
+        public const double SelfDestructRefund = 0.5;
+        public const double BomberKillStructureChance = 0.1;
+        public const double BomberKillIpChance = 1.2;
+        public const double BomberKillIpAmount = 1;
+        public const int PlanetWarsMaxTeamsize = 4;
+
+}
 }

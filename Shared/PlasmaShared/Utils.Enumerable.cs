@@ -1,5 +1,7 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.IO;
+using System.IO.Compression;
 using System.Linq;
 using System.Reflection;
 using System.Security.Cryptography;
@@ -65,6 +67,30 @@ namespace PlasmaShared
                 return e.Types.Where(t => t != null);
             }
         }
+        /// <summary>Moved here from Utils.cs, which cannot compile outside .NET Framework -
+        /// it is 900 lines of GDI+. This is eleven lines of System.IO.Compression, and
+        /// MapsController.Detail needs it to read the map metadata the registrar wrote.</summary>
+        public static byte[] Decompress(this byte[] data)
+        {
+            using (var compressedStream = new MemoryStream(data))
+            using (var zipStream = new GZipStream(compressedStream, CompressionMode.Decompress))
+            using (var resultStream = new MemoryStream())
+            {
+                var buffer = new byte[4096];
+                int read;
+                while ((read = zipStream.Read(buffer, 0, buffer.Length)) > 0) resultStream.Write(buffer, 0, read);
+                return resultStream.ToArray();
+            }
+        }
+
+        /// <summary>Moved here from Utils.cs for the same reason as Decompress: that file
+        /// is 900 lines of GDI+ and cannot compile on .NET 9. SpotlightHandler needs this.</summary>
+        public static string[] Lines(this string source)
+        {
+            if (source == null) return new string[] { };
+            else return source.Replace("\r\n", "\n").Split('\n');
+        }
+
         public static string EscapePath(this string path)
         {
             if (String.IsNullOrEmpty(path)) return path;
@@ -136,6 +162,47 @@ namespace PlasmaShared
                 array[n] = array[k];
                 array[k] = temp;
             }
+        }
+    
+        /// <summary>
+        /// Pure string formatting, moved here from Utils.cs so the port can link it.
+        /// Read by Planetwars/PwMatchMaker.cshtml and Missions/Detail.cshtml, and by the game
+        /// client, which is why it stays in PlasmaShared rather than moving to the website.
+        /// </summary>
+        public static string PrintTimeRemaining(long secs)
+        {
+            if (secs <= 0) return "";
+            if (secs < 60) return String.Format("{0}s", secs);
+            if (secs < 3600) return String.Format("{0}m {1}s", secs / 60, secs % 60);
+            return String.Format("{0}h {1}m {2}s", secs / 3600, secs / 60 % 60, secs % 60);
+        }
+
+        public static string PrintTimeRemaining(this TimeSpan timeSpan)
+        {
+            return PrintTimeRemaining((int)timeSpan.TotalSeconds);
+        }
+
+        /// <summary>
+        /// Pairs each item with its position. Pure generics with no dependencies, moved here
+        /// from Utils.cs so LaddersController can be linked - the eighth thing found stranded
+        /// in the half that needs System.Drawing.
+        /// </summary>
+        public static IEnumerable<Indexed<T>> ToIndexedList<T>(this IEnumerable<T> enumeration)
+        {
+            return enumeration.Select((x, i) => new Indexed<T>(x, i));
+        }
+    }
+
+    /// <summary>Beside the class, as it was in Utils.cs.</summary>
+    public struct Indexed<T>
+    {
+        public readonly T Item;
+        public readonly int Index;
+
+        public Indexed(T item, int index)
+        {
+            Item = item;
+            Index = index;
         }
     }
 }
