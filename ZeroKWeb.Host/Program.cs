@@ -35,6 +35,12 @@ namespace ZeroKWeb.Host
                 return 2;
             }
 
+            // Seeding a PlanetWars round, for tools/stack.sh. These do their work and stop; no
+            // web application is built, because the rows have to exist BEFORE the lobby server
+            // starts and the site is not involved in that.
+            if (args.Contains("--seed-planetwars-round")) return SeedPlanetWarsRound();
+            if (args.Contains("--remove-planetwars-round")) return RemovePlanetWarsRound();
+
             // The site's static content - img/, Scripts/, Styles/ - lives in Zero-K.info, and
             // the layout reads it through Server.MapPath. Without this the layout throws on
             // Directory.GetFiles("~/img/screenshots"), which is a missing web root rather than
@@ -59,10 +65,38 @@ namespace ZeroKWeb.Host
             // so it is consulted before the built-in providers, none of which know the type.
             builder.Services.AddControllersWithViews(options =>
                 options.ModelBinderProviders.Insert(0, new System.Web.HttpPostedFileBinderProvider()));
+            // Web.config: <globalization uiCulture="en" culture="en-US" />. Nothing here pinned it,
+            // so formatting followed whatever locale the process happened to start in - invariant
+            // in the container, and whatever LANG says on a real host. A server in a de_DE locale
+            // would render 1234,56 and 29.09.2026 where the site running today renders 1234.56 and
+            // 9/29/2026, on every page, with nothing failing.
+            //
+            // Set as the thread defaults rather than through UseRequestLocalization: <globalization>
+            // does not negotiate from Accept-Language unless it says culture="auto", and this one
+            // does not, so a fixed default is the same behaviour and not a new one.
+            System.Globalization.CultureInfo.DefaultThreadCurrentCulture = new System.Globalization.CultureInfo("en-US");
+            System.Globalization.CultureInfo.DefaultThreadCurrentUICulture = new System.Globalization.CultureInfo("en");
+
             builder.Services.AddHttpContextAccessor();
             builder.Services.AddZkAuthentication();
 
             var app = builder.Build();
+
+            // ZK_RENDERED_VIEWS: append the path of every Razor view that actually RENDERS.
+            //
+            // 123 views compile. That is checked, and it is not the same claim as any of them
+            // having executed - News/Index.cshtml compiled for weeks and threw on its first
+            // request. This is how the difference gets counted rather than guessed at: run the
+            // harness with the variable set and diff what comes out against the inventory.
+            //
+            // Off unless the variable is set, so it costs a request nothing in normal runs.
+            var renderedLog = Environment.GetEnvironmentVariable("ZK_RENDERED_VIEWS");
+            if (!string.IsNullOrEmpty(renderedLog))
+            {
+                var seen = new System.Collections.Concurrent.ConcurrentDictionary<string, byte>();
+                var listener = app.Services.GetRequiredService<System.Diagnostics.DiagnosticListener>();
+                listener.Subscribe(new RenderedViewRecorder(seen, renderedLog));
+            }
 
             // The ambient Global the views read. Nothing signs anyone in yet, so it answers
             // the same as it does for an anonymous request - see Mvc5Compat/GlobalCompat.cs.
@@ -108,6 +142,36 @@ namespace ZeroKWeb.Host
             // default, Html.ActionLink("Forum index", "Index") renders as "/" because routing elides
             // the defaults, which is correct and makes the link impossible to tell apart from a
             // broken one. The first version of this check asserted the wrong URL for that reason.
+            // What MVC 5's MvcApplication_Error does, and nothing more.
+            //
+            // On 4.8 an unhandled request exception reaches Global.asax, which writes it with
+            // Trace.TraceError - and Global.StartApplication has put a ZkServerTraceListener on
+            // Trace.Listeners, so it lands in the log the Admin/TraceLogs page reads. ASP.NET Core
+            // logs through ILogger instead, so on the port those exceptions went to Kestrel's
+            // console and nowhere the site can see. This host does not call StartApplication - it
+            // deliberately starts no lobby server - but the Trace call is the half that belongs to
+            // serving a request rather than to booting the application.
+            //
+            // The "does not implement IController" filter is copied verbatim: on 4.8 that message
+            // is what a request for a missing controller produces, and it was noise worth dropping.
+            // It is kept so this reproduces the original rather than improving on it.
+            //
+            // The exception is RETHROWN. MVC 5 leaves it for customErrors to turn into a page, and
+            // choosing what this host shows instead would be inventing behaviour, not porting it.
+            app.Use(async (context, next) =>
+            {
+                try
+                {
+                    await next();
+                }
+                catch (Exception ex)
+                {
+                    if (!ex.Message.Contains("was not found or does not implement IController"))
+                        System.Diagnostics.Trace.TraceError(ex.ToString());
+                    throw;
+                }
+            });
+
             app.MapControllerRoute("default", "{controller=Home}/{action=Index}/{id?}");
 
             if (serving)
@@ -143,7 +207,16 @@ namespace ZeroKWeb.Host
                     Console.WriteLine("serving built bundles from " + built);
                 }
 
-                foreach (var assets in new[] { "img", "Scripts", "Styles" })
+                // Resources is the fourth because it is content the site PUBLISHES, not content
+                // it displays: {BaseSiteUrl}/Resources/{name}.metadata.xml.gz is where the game
+                // client downloads map and game metadata from, and now where a lobby server in
+                // another process falls back to when it cannot read the website's disk. IIS
+                // serves it as static content today; nothing here did.
+                //
+                // The directory is not in the repository - AutoRegistrator writes it on a
+                // deployment - and the loop below skips what is not there, so this costs a
+                // checkout nothing.
+                foreach (var assets in new[] { "img", "Scripts", "Styles", GlobalConst.ResourceFolder })
                 {
                     var directory = System.IO.Path.Combine(FindSiteRoot(), assets);
                     if (!System.IO.Directory.Exists(directory)) continue;
@@ -400,6 +473,27 @@ namespace ZeroKWeb.Host
                     failures += Check(signIn.StatusCode == System.Net.HttpStatusCode.Redirect,
                         "  the right password signs in");
 
+                    // How long that cookie is good for. Web.config says timeout="2880" - minutes,
+                    // so two days - and the port had 30 days, which nobody had written down as a
+                    // decision. A stolen cookie outliving the Framework site's by fifteen times is
+                    // not something a status code would ever show.
+                    var authCookie = signIn.Headers.TryGetValues("Set-Cookie", out var setCookies)
+                        ? setCookies.FirstOrDefault(x => x.StartsWith("ZkAuth="))
+                        : null;
+                    failures += Check(authCookie != null, "  and sets the auth cookie");
+                    if (authCookie != null)
+                    {
+                        var expires = System.Text.RegularExpressions.Regex.Match(authCookie, @"expires=([^;]+)", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                        var lifetime = expires.Success && DateTime.TryParse(expires.Groups[1].Value,
+                                           System.Globalization.CultureInfo.InvariantCulture,
+                                           System.Globalization.DateTimeStyles.AdjustToUniversal, out var when)
+                            ? when - DateTime.UtcNow
+                            : (TimeSpan?)null;
+                        failures += Check(lifetime != null && lifetime.Value.TotalHours > 47 && lifetime.Value.TotalHours < 49,
+                            "  and it lasts the 48 hours Web.config asks for, not longer ("
+                            + (lifetime?.TotalHours.ToString("0.0") ?? "no expiry") + "h)");
+                    }
+
                     var whoami = await (await client.GetAsync(Url + "/Harness/Whoami")).Content.ReadAsStringAsync();
                     failures += Check(whoami.Contains("signed in as " + name),
                         "  the cookie comes back as an Account (" + whoami.Trim() + ")");
@@ -548,9 +642,11 @@ namespace ZeroKWeb.Host
                 failures += await CheckMaps(client);
                 failures += await CheckSteamAndRealLogon();
                 failures += await CheckEngines();
+                failures += await CheckPagesNobodyHadRequested(client);
                 failures += await CheckPlanetwarsActionSurface();
                 failures += await CheckClanActionSurface();
                 failures += await CheckFormPostsAreGuarded();
+                failures += await CheckPlanetWarsMatchMaker();
 
                 Console.WriteLine();
                 if (failures == 0)
@@ -563,6 +659,88 @@ namespace ZeroKWeb.Host
             }
         }
 
+
+        /// <summary>
+        /// Planetwars/PwMatchMaker.cshtml, the last PlanetWars view that had never rendered.
+        ///
+        /// It is not blocked on a row the way Galaxy and Planet were. The action is [Auth] and
+        /// opens with <c>Global.LobbyApi.IsPlanetWarsMatchMakerRunning</c>, so with no lobby
+        /// server attached it cannot reach the view at all - and this harness deliberately runs
+        /// without one, which is the property the null guards in Planet.cshtml and Galaxy.cshtml
+        /// exist to keep.
+        ///
+        /// So it SKIPS rather than fails when there is no lobby server, and runs for real when
+        /// there is: tools/stack.sh sets the LobbyApiUrl MiscVar and starts an actual lobby
+        /// server beside the site, and the site container runs these same checks when it is given
+        /// no --serve. A skip that printed nothing would be the worst of both - this says which
+        /// of the two runs happened, so "it passed" cannot quietly mean "it was not attempted".
+        ///
+        /// A real server always answers: PlanetWarsMatchMaker is constructed unconditionally in
+        /// the ZkLobbyServer constructor, and GenerateLobbyCommand returns a Clear command rather
+        /// than null when PlanetWars is not running. So the view renders with no options, and the
+        /// assertion is deliberately about the view's own markup rather than about a vote: the
+        /// options loop needs a PlanetWars round in progress, which is not something a check can
+        /// seed, and claiming otherwise would be the same mistake the galaxy links nearly were.
+        /// </summary>
+        private static async Task<int> CheckPlanetWarsMatchMaker()
+        {
+            if (ZeroKWeb.Global.LobbyApi == null)
+            {
+                Console.WriteLine("   ....  /Planetwars/MatchMaker needs a lobby server and none is "
+                                  + "configured - run tools/stack.sh, which starts one");
+                return 0;
+            }
+
+            return await AsModerator(async client =>
+            {
+                var response = await client.GetAsync(Url + "/Planetwars/MatchMaker");
+                var html = await response.Content.ReadAsStringAsync();
+
+                // The action answers Content("Match maker offline") when the lobby server says the
+                // matchmaker is not running, and that is a 200 with no view behind it. Asserting
+                // the status alone would pass on exactly that.
+                var failures = Check(response.IsSuccessStatusCode && html.Contains("id=\"matchMaker\""),
+                    "/Planetwars/MatchMaker rendered its view against a real lobby server ("
+                    + (int)response.StatusCode + ", " + html.Length + " bytes)");
+
+                int planetID, factionID;
+                using (var db = new ZkDataContext())
+                {
+                    var planet = db.Planets.FirstOrDefault(x => x.Name == "Harness Planet");
+                    var faction = db.Factions.FirstOrDefault(x => x.Name == "Harness Faction");
+                    if (planet == null || faction == null)
+                    {
+                        Console.WriteLine("   ....  and its options loop needs a seeded round; "
+                                          + "tools/stack.sh seeds one before the lobby server starts");
+                        return failures;
+                    }
+                    planetID = planet.PlanetID;
+                    factionID = faction.FactionID;
+                }
+
+                // The view renders with no options at all when PlanetWars is not running -
+                // GenerateLobbyCommand answers a Clear command rather than null - so the check
+                // above passes on a page whose foreach never runs. This is the part that makes
+                // the loop execute: one attack option, over the same API the lobby server
+                // publishes to everyone else.
+                ZeroKWeb.Global.LobbyApi.AddPlanetWarsAttackOption(planetID, factionID);
+
+                var withOption = await client.GetAsync(Url + "/Planetwars/MatchMaker");
+                var optionHtml = await withOption.Content.ReadAsStringAsync();
+
+                failures += Check(optionHtml.Contains("Harness Planet"),
+                    "and with an attack option on it, the options loop renders the planet ("
+                    + optionHtml.Length + " bytes)");
+                failures += Check(optionHtml.Contains("[HARN]"),
+                    "with the attacking faction beside it");
+                // Only the loop's CanSelectForBattle branch emits this, and only for a viewer in
+                // the attacking faction - which the seed put them in.
+                failures += Check(optionHtml.Contains("MatchMakerJoin"),
+                    "and a Join form, which is the branch a viewer outside the faction never sees");
+
+                return failures;
+            });
+        }
 
         /// <summary>
         /// HomeController's own Logon, which is the site's real sign-in page - the one visitors
@@ -1531,6 +1709,293 @@ namespace ZeroKWeb.Host
         }
 
         /// <summary>
+        /// A galaxy with two linked planets, for the PlanetWars pages.
+        ///
+        /// The fixture has no galaxies and no planets, and four actions open with
+        /// `Galaxies.Single(g =&gt; g.IsDefault)` or `Planets.Single(...)` - so /Planetwars,
+        /// /Planetwars/Minimap, /Planetwars/Ladder and /Planetwars/Planet all threw before they
+        /// reached a view.
+        ///
+        /// **Two planets and a link, not one planet.** Galaxy.cshtml draws the map's links as
+        /// native SVG, and all of that - the gradient defs, GalaxyMapGeometry.Link, the rotate
+        /// transform - sits inside `foreach (var link in Model.Links)`. A galaxy with one planet
+        /// renders the page with that loop running zero times, which would report the view as
+        /// rendered while the half of it that was rewritten from Raphael had never run.
+        ///
+        /// ImageName is set because /Planetwars composes the galaxy JPEG on first request from
+        /// `File.ReadAllBytes(MapPath("/img/galaxies/" + gal.ImageName))`. A null there reads a
+        /// directory rather than a file.
+        ///
+        /// The planets point at real Resources from the fixture rather than seeded ones: the
+        /// views read `planet.Resource.MapPlanetWarsIcon` and the map's name, and composing the
+        /// map reads that icon off disk.
+        /// </summary>
+        private static async Task<int> WithGalaxy(Func<int, int, int, Task<int>> body)
+        {
+            // A round seeded from outside this process - tools/stack.sh does it before the lobby
+            // server starts - is ALREADY the default galaxy. Seeding a second one makes
+            // Galaxies.Single(x => x.IsDefault) throw, and that opens /Planetwars, /Home and the
+            // site's own Logon, so eight unrelated checks turn into 500s. Reuse it, and leave it
+            // alone afterwards: it belongs to whoever seeded it.
+            var seeded = FindSeededGalaxy();
+            if (seeded != null) return await body(seeded.Value.GalaxyID, seeded.Value.PlanetID, seeded.Value.OtherPlanetID);
+
+            var (galaxyID, planetID, otherPlanetID) = SeedGalaxyRows();
+
+            try
+            {
+                return await body(galaxyID, planetID, otherPlanetID);
+            }
+            finally
+            {
+                RemoveGalaxyRows(galaxyID);
+            }
+        }
+
+        /// <summary>The seeded round, if some other process left one behind. By name; ids do not
+        /// survive the gap between two processes.</summary>
+        private static (int GalaxyID, int PlanetID, int OtherPlanetID)? FindSeededGalaxy()
+        {
+            using (var db = new ZkDataContext())
+            {
+                var planet = db.Planets.FirstOrDefault(x => x.Name == "Harness Planet");
+                var other = db.Planets.FirstOrDefault(x => x.Name == "Harness Neighbour");
+                if (planet == null || other == null) return null;
+                return (planet.GalaxyID, planet.PlanetID, other.PlanetID);
+            }
+        }
+
+        /// <summary>
+        /// A PlanetWars round the lobby server in the NEXT process will find already running.
+        ///
+        /// Everything here has to be in the database before ZkLobbyServer starts, and that is not
+        /// a preference: PlanetWarsMatchMaker's constructor returns immediately when there is no
+        /// default galaxy, leaving its faction list null, and it caches the factions it does find.
+        /// MiscVar caches per process too. A round seeded afterwards is a round the matchmaker
+        /// never hears about, and the failure is silence - AddAttackOption catches, traces and
+        /// returns.
+        ///
+        /// The planets stay neutral and the faction owns nothing, which is what makes them
+        /// attackable without seeding a whole game state; see SeedGalaxyRows.
+        ///
+        /// Removal is by NAME rather than by id, because the process that removes is not the one
+        /// that seeded and ids do not survive the gap.
+        /// </summary>
+        private static int SeedPlanetWarsRound()
+        {
+            RemovePlanetWarsRound();
+
+            var (galaxyID, planetID, otherPlanetID) = SeedGalaxyRows();
+
+            using (var db = new ZkDataContext())
+            {
+                var faction = NewHarnessFaction();
+                db.Factions.Add(faction);
+                db.SaveChanges();
+
+                // The viewer is in the attacking faction, so the options loop renders its Join
+                // form as well as the option: CanSelectForBattle gates that on the player's own
+                // faction, and an option nobody can join renders one branch of the loop short.
+                var account = db.Accounts.OrderBy(a => a.AccountID).First();
+                account.FactionID = faction.FactionID;
+                db.SaveChanges();
+
+                Console.WriteLine("seeded galaxy " + galaxyID + ", planets " + planetID + " and "
+                                  + otherPlanetID + ", faction " + faction.FactionID);
+            }
+
+            MiscVar.PlanetWarsMode = PlanetWarsModes.Running;
+            Console.WriteLine("PlanetWars mode is now Running");
+            return 0;
+        }
+
+        private static int RemovePlanetWarsRound()
+        {
+            using (var db = new ZkDataContext())
+            {
+                foreach (var account in db.Accounts.Where(a => a.Faction.Name == "Harness Faction").ToList())
+                    account.FactionID = null;
+                db.SaveChanges();
+
+                foreach (var galaxyID in db.Planets.Where(x => x.Name == "Harness Planet")
+                             .Select(x => x.GalaxyID).Distinct().ToList())
+                    RemoveGalaxyRows(galaxyID);
+
+                db.Factions.RemoveRange(db.Factions.Where(f => f.Name == "Harness Faction"));
+
+                // The ROW, not the value. MiscVar.SetValue writes AllOffline where there was
+                // nothing before, and the fixture has no planetWarsMode row at all - the getter
+                // answers AllOffline for a missing one. Setting it back would behave identically
+                // and still leave the fixture a row heavier than it was found.
+                db.MiscVars.RemoveRange(db.MiscVars.Where(v => v.VarName == "planetWarsMode"));
+                db.SaveChanges();
+            }
+
+            return 0;
+        }
+
+        /// <summary>The faction the harness seeds, wherever it seeds one.</summary>
+        private static Faction NewHarnessFaction() => new Faction
+        {
+            Name = "Harness Faction", Shortcut = "HARN", Color = "#3366cc",
+            Metal = 0, Bombers = 0, Dropships = 0, Warps = 0,
+            EnergyDemandLastTurn = 0, EnergyProducedLastTurn = 0,
+            VictoryPoints = 0, IsDeleted = false,
+        };
+
+        /// <summary>
+        /// The default galaxy, two linked planets on it, and nothing else. Shared by WithGalaxy,
+        /// which wraps a body in it, and by --seed-planetwars-round, which has to leave it behind
+        /// for a lobby server in another process to read. Two implementations of the same rows
+        /// would drift, and the one that drifted would be the one nobody ran.
+        ///
+        /// The planets are left NEUTRAL - no OwnerFactionID - on purpose, and that is what makes
+        /// a round possible at all: Planet.CheckLinkAttack allows an attack outright when the
+        /// planet has no faction and the attacker owns no planets, so a seeded faction can be
+        /// given an attack option without also seeding treaties, structures and dropships.
+        /// </summary>
+        private static (int GalaxyID, int PlanetID, int OtherPlanetID) SeedGalaxyRows()
+        {
+            using (var db = new ZkDataContext())
+            {
+                var resources = db.Resources.OrderBy(r => r.ResourceID).Take(2).ToList();
+
+                var galaxy = new Galaxy
+                {
+                    IsDefault = true, IsDirty = false, Started = DateTime.UtcNow.AddDays(-1),
+                    ImageName = "galaxy1.jpg",
+                    Width = 1000, Height = 1000, Turn = 1, AttackerSideCounter = 0,
+                };
+                db.Galaxies.Add(galaxy);
+                db.SaveChanges();
+                var galaxyID = galaxy.GalaxyID;
+
+                // Apart on both axes, so the link between them has a length and an angle. Two
+                // planets sharing a Y would leave GalaxyMapGeometry.Link rotating by zero, and
+                // zero is the one angle that looks right however wrong the arithmetic is.
+                var planetID = AddPlanet(db, galaxyID, "Harness Planet", 0.35, 0.40, resources[0].ResourceID);
+                var otherPlanetID = AddPlanet(db, galaxyID, "Harness Neighbour", 0.65, 0.60,
+                    resources[resources.Count > 1 ? 1 : 0].ResourceID);
+
+                db.Links.Add(new Link { GalaxyID = galaxyID, PlanetID1 = planetID, PlanetID2 = otherPlanetID });
+                db.SaveChanges();
+                return (galaxyID, planetID, otherPlanetID);
+            }
+        }
+
+        private static void RemoveGalaxyRows(int galaxyID)
+        {
+            using (var db = new ZkDataContext())
+            {
+                db.Links.RemoveRange(db.Links.Where(l => l.GalaxyID == galaxyID));
+                db.SaveChanges();
+                db.Planets.RemoveRange(db.Planets.Where(p => p.GalaxyID == galaxyID));
+                db.SaveChanges();
+                var galaxy = db.Galaxies.FirstOrDefault(g => g.GalaxyID == galaxyID);
+                if (galaxy != null) { db.Galaxies.Remove(galaxy); db.SaveChanges(); }
+            }
+
+            // /Planetwars caches the map it composed as a file, and that cache lives in the
+            // repository beside the two tracked renders. Left behind, it is an untracked
+            // artifact in a checked-out tree.
+            var render = System.IO.Path.Combine(FindSiteRoot(), "img", "galaxies", "render_" + galaxyID + ".jpg");
+            if (System.IO.File.Exists(render)) System.IO.File.Delete(render);
+        }
+
+        /// <summary>Points the galaxy at its winning faction, or at nobody again.</summary>
+        private static void SetGalaxyWinner(int galaxyID, int? factionID, string endMessage)
+        {
+            using (var db = new ZkDataContext())
+            {
+                var galaxy = db.Galaxies.Single(g => g.GalaxyID == galaxyID);
+                galaxy.WinnerFactionID = factionID;
+                galaxy.EndMessage = endMessage;
+                db.SaveChanges();
+            }
+        }
+
+        private static int AddPlanet(ZkDataContext db, int galaxyID, string name, double x, double y, int resourceID)
+        {
+            var planet = new Planet
+            {
+                GalaxyID = galaxyID,
+                Name = name,
+                TeamSize = 2,
+                X = x,
+                Y = y,
+                MapResourceID = resourceID,
+            };
+            db.Planets.Add(planet);
+            db.SaveChanges();
+            return planet.PlanetID;
+        }
+
+        /// <summary>
+        /// A faction and a clan, for the pages that cannot exist without them.
+        ///
+        /// The fixture has neither - make-fixture.py nulls ClanID and FactionID on every account
+        /// and copies no rows for either table - so Clans/Detail and Factions/Detail were not
+        /// merely unrendered, they were unreachable: one answered "not found" and the other threw
+        /// from Single(). A survey that asked for them would have been asserting that the fixture
+        /// has data.
+        ///
+        /// Seeded and removed the way AsModerator seeds an account, and for the same reason: the
+        /// alternative is putting rows in the committed fixture, which every other check would
+        /// then have to account for. The ids are returned rather than assumed, because they are
+        /// IDENTITY columns and the tables are empty - the first row is not necessarily 1.
+        ///
+        /// The account is joined to both, and put back afterwards, because a clan page with no
+        /// members renders a different and much shorter view of itself.
+        /// </summary>
+        private static async Task<int> WithFactionAndClan(Func<int, int, Task<int>> body)
+        {
+            int factionID, clanID, accountID;
+            int? originalFaction, originalClan;
+
+            using (var db = new ZkDataContext())
+            {
+                var faction = NewHarnessFaction();
+                db.Factions.Add(faction);
+
+                var clan = new Clan { ClanName = "Harness Clan", Shortcut = "HC", IsDeleted = false };
+                db.Clans.Add(clan);
+                db.SaveChanges();
+
+                factionID = faction.FactionID;
+                clanID = clan.ClanID;
+
+                var account = db.Accounts.OrderBy(a => a.AccountID).First();
+                accountID = account.AccountID;
+                originalFaction = account.FactionID;
+                originalClan = account.ClanID;
+                account.FactionID = factionID;
+                account.ClanID = clanID;
+                db.SaveChanges();
+            }
+
+            try
+            {
+                return await body(factionID, clanID);
+            }
+            finally
+            {
+                using (var db = new ZkDataContext())
+                {
+                    var account = db.Accounts.Single(a => a.AccountID == accountID);
+                    account.FactionID = originalFaction;
+                    account.ClanID = originalClan;
+                    db.SaveChanges();
+
+                    var clan = db.Clans.FirstOrDefault(c => c.ClanID == clanID);
+                    if (clan != null) db.Clans.Remove(clan);
+                    var faction = db.Factions.FirstOrDefault(f => f.FactionID == factionID);
+                    if (faction != null) db.Factions.Remove(faction);
+                    db.SaveChanges();
+                }
+            }
+        }
+
+        /// <summary>
         /// The two views that diverged for their child actions - Users/Detail and
         /// Battles/Detail - requested as pages.
         ///
@@ -1542,6 +2007,272 @@ namespace ZeroKWeb.Host
         /// Both were in `other` until now for unrelated compile errors, which is what had been
         /// hiding the fact that they were child-action views at all.
         /// </summary>
+        /// <summary>
+        ///     The controllers no request had ever reached.
+        ///
+        ///     Eighteen of the site's thirty-four were exercised here; these are from the other
+        ///     sixteen. They compiled, their views compiled, and nothing more - which is exactly the
+        ///     gap that hid every defect the lobby port found by running things. It hid three more
+        ///     here, all in Autocomplete, and all of them would have passed a check that only
+        ///     asserted a status code:
+        ///
+        ///     - Json(data, JsonRequestBehavior.AllowGet) bound to ASP.NET Core's OWN
+        ///       Json(object, object), because an instance method beats an extension method. The
+        ///       compat overload was never called and the enum arrived as serializer settings: 500.
+        ///     - AutocompleteItem had public FIELDS. System.Text.Json does not serialise those, so
+        ///       the endpoints answered [{},{},{}] - valid JSON, correct status, no data.
+        ///     - PrintMap(null, name) threw, because the ported Url(helper) dereferenced the helper
+        ///       that MVC 5's version ignores.
+        ///
+        ///     So these assert what came back, not that something did.
+        /// </summary>
+        /// <summary>
+        ///     Records which views render, for ZK_RENDERED_VIEWS.
+        ///
+        ///     A plain IObserver rather than SubscribeWithAdapter: Microsoft.Extensions
+        ///     .DiagnosticAdapter, which that needs, does not exist on .NET 9. The payload of
+        ///     BeforeViewPage is an anonymous type, so its `Page` comes out by reflection. The
+        ///     property is capitalised; `page`, which the older adapter API used, silently finds
+        ///     nothing and the log comes out empty.
+        /// </summary>
+        private sealed class RenderedViewRecorder : IObserver<KeyValuePair<string, object>>
+        {
+            private readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> seen;
+            private readonly string path;
+
+            public RenderedViewRecorder(System.Collections.Concurrent.ConcurrentDictionary<string, byte> seen, string path)
+            {
+                this.seen = seen;
+                this.path = path;
+            }
+
+            public void OnNext(KeyValuePair<string, object> item)
+            {
+                if (item.Key != "Microsoft.AspNetCore.Mvc.Razor.BeforeViewPage" || item.Value == null) return;
+
+                var page = item.Value.GetType().GetProperty("Page")?.GetValue(item.Value);
+                var viewPath = page?.GetType().GetProperty("Path")?.GetValue(page) as string;
+                if (viewPath != null && seen.TryAdd(viewPath, 0))
+                    lock (seen) System.IO.File.AppendAllText(path, viewPath + Environment.NewLine);
+            }
+
+            public void OnCompleted() { }
+            public void OnError(Exception error) { }
+        }
+
+        private static async Task<int> CheckPagesNobodyHadRequested(HttpClient client)
+        {
+            Console.WriteLine();
+            Console.WriteLine("pages no request had ever reached:");
+            var failures = 0;
+
+            // /Home, /Forum and /Clans are not from the untouched sixteen - their controllers were
+            // already reached by other checks. Their INDEX views were not rendered by anything,
+            // which the ZK_RENDERED_VIEWS measurement made visible: a controller being exercised
+            // says nothing about which of its views ever execute.
+            foreach (var path in new[]
+                     {
+                         "/Factions", "/Missions", "/Mods", "/Contributions", "/LobbyNews",
+                         "/Download", "/Images", "/Home", "/Forum", "/Clans",
+                         // /Static needs its name: Index(string name = "LobbyStart") answers
+                         // Content("") for everything except UnitGuide, so the bare path is a
+                         // 200 of nothing BY DESIGN. Asking for the page without it measured the
+                         // default and would have been read as the view rendering.
+                         "/Static?name=UnitGuide",
+                     })
+            {
+                var response = await client.GetAsync(Url + path);
+                var html = await response.Content.ReadAsStringAsync();
+                failures += Check(response.IsSuccessStatusCode && html.Contains("</html>"),
+                    path + " is a whole page (" + (int)response.StatusCode + ", " + html.Length + " bytes)");
+            }
+
+            // Autocomplete answers JSON, and answering it EMPTY is the failure that looked like
+            // success - so every one of these checks the payload rather than the status.
+            foreach (var probe in new[]
+                     {
+                         new { Path = "/Autocomplete?term=t", What = "everything" },
+                         new { Path = "/Autocomplete/Users?term=p", What = "users" },
+                         new { Path = "/Autocomplete/Maps?term=t", What = "maps" },
+                     })
+            {
+                var response = await client.GetAsync(Url + probe.Path);
+                var json = await response.Content.ReadAsStringAsync();
+                failures += Check(response.IsSuccessStatusCode, probe.Path + " answered (" + (int)response.StatusCode + ")");
+                failures += Check(json.Contains("\"id\"") && json.Contains("\"label\""),
+                    "and the " + probe.What + " it returned have fields, not [{},{}] - "
+                    + "System.Text.Json ignores public fields where MVC 5's serialiser wrote them");
+            }
+
+            // The site's other JSON endpoint, and the only one outside Autocomplete. It serialises
+            // an ANONYMOUS type, whose members are properties, so it never had the empty-object
+            // problem - but it did go through the same Json(data, JsonRequestBehavior) overload, so
+            // it answered 500 like the rest until that was fixed.
+            //
+            // isDownloadable=0 because the default is 1 and the fixture's maps have no download
+            // rows: the default answers [] correctly, which would make this check pass while
+            // proving nothing. /Maps itself still lists maps, through three UNFILTERED sections of
+            // its view - checked, so the difference is understood rather than suspected.
+            var maps = await client.GetAsync(Url + "/Maps/JsonSearch?search=test&isDownloadable=0");
+            var mapsJson = await maps.Content.ReadAsStringAsync();
+            failures += Check(maps.IsSuccessStatusCode, "/Maps/JsonSearch answered (" + (int)maps.StatusCode + ")");
+            failures += Check(mapsJson.Contains("\"internalName\""), "and it returned maps with their fields");
+
+            // Clans/Detail and Factions/Detail need rows to exist at all: the fixture has no
+            // clans and no factions, so one answered "not found" and the other threw from
+            // Single(). Seeded here rather than committed to the fixture - see WithFactionAndClan.
+            failures += await WithFactionAndClan(async (factionID, clanID) =>
+            {
+                var seeded = 0;
+                foreach (var path in new[] { "/Factions/Detail/" + factionID, "/Clans/Detail/" + clanID })
+                {
+                    var response = await client.GetAsync(Url + path);
+                    var html = await response.Content.ReadAsStringAsync();
+                    seeded += Check(response.IsSuccessStatusCode && html.Contains("</html>"),
+                        path + " is a whole page (" + (int)response.StatusCode + ", " + html.Length + " bytes)");
+                }
+
+                // The seeded rows reach the page, not just its chrome. Asserting only "</html>"
+                // would pass on a page that rendered its layout and lost its model, which is the
+                // shape of failure this port has hit twice - an empty grid and an empty post.
+                var clan = await (await client.GetAsync(Url + "/Clans/Detail/" + clanID)).Content.ReadAsStringAsync();
+                seeded += Check(clan.Contains("Harness Clan"), "and the clan's name is in it");
+                var faction = await (await client.GetAsync(Url + "/Factions/Detail/" + factionID)).Content.ReadAsStringAsync();
+                seeded += Check(faction.Contains("Harness Faction"), "and the faction's name is in it");
+
+                return seeded;
+            });
+
+            // PlanetWars. Four actions open with Single() over a table the fixture leaves empty,
+            // so none of them had ever reached a view - eleven never-rendered views behind two
+            // missing rows.
+            failures += await WithGalaxy(async (galaxyID, planetID, otherPlanetID) =>
+            {
+                var pw = 0;
+                foreach (var path in new[] { "/Planetwars", "/Planetwars/Minimap", "/Planetwars/Ladder", "/Planetwars/Planet/" + planetID })
+                {
+                    var response = await client.GetAsync(Url + path);
+                    var html = await response.Content.ReadAsStringAsync();
+                    pw += Check(response.IsSuccessStatusCode && html.Contains("</html>"),
+                        path + " is a whole page (" + (int)response.StatusCode + ", " + html.Length + " bytes)");
+                }
+
+                // The planet page carries the seeded planet, not just the layout around it.
+                var planet = await (await client.GetAsync(Url + "/Planetwars/Planet/" + planetID)).Content.ReadAsStringAsync();
+                pw += Check(planet.Contains("Harness Planet"), "and the planet's name is in it");
+
+                // The galaxy map drew its link. Both planets being named proves the planet loop
+                // ran; the gradient id proves the link loop did, and that is the part of the view
+                // that replaced Raphael. Asserting the page alone would pass with Links empty.
+                var galaxy = await (await client.GetAsync(Url + "/Planetwars")).Content.ReadAsStringAsync();
+                pw += Check(galaxy.Contains("Harness Planet") && galaxy.Contains("Harness Neighbour"),
+                    "the galaxy map names both planets");
+                pw += Check(galaxy.Contains("id=\"lg" + planetID + "_" + otherPlanetID + "\""),
+                    "and drew the link between them");
+
+                // The page PlanetWars shows between seasons. It used to be its own view - the
+                // Index action returned View("GalaxyOffline") - until 2017 moved it into the
+                // switch at the top of Galaxy.cshtml and drove it from the galaxy row instead.
+                // MiscVar.PlanetWarsMode defaults to AllOffline when unset, so every request the
+                // harness has ever made was already in that mode; what had never run is the half
+                // of it that needs a winner, which is the half that replaced the deleted view.
+                pw += await WithFactionAndClan(async (factionID, clanID) =>
+                {
+                    // One word between the stars on purpose: the wiki parser's bold stops at a
+                    // space, and a phrase would come back with the stars still in it.
+                    SetGalaxyWinner(galaxyID, factionID, "The *Harness* won the season.");
+
+                    // Set, not assumed. MiscVar.PlanetWarsMode reads AllOffline only while
+                    // nothing has set it, and tools/stack.sh seeds a RUNNING round - so a check
+                    // that took the ambient mode passed here and failed there, asserting the
+                    // offline page against a galaxy the site was rendering as live.
+                    var mode = MiscVar.PlanetWarsMode;
+                    MiscVar.PlanetWarsMode = PlanetWarsModes.AllOffline;
+                    try
+                    {
+                        var ended = await (await client.GetAsync(Url + "/Planetwars")).Content.ReadAsStringAsync();
+                        return Check(ended.Contains("PlanetWars ended, Harness Faction won!"),
+                                   "the finished season names its winner")
+                             + Check(ended.Contains("The <strong>Harness</strong> won the season."),
+                                   "and its end message went through the wiki parser");
+                    }
+                    finally
+                    {
+                        MiscVar.PlanetWarsMode = mode;
+                        // Before the faction is removed under us: the galaxy points at it.
+                        SetGalaxyWinner(galaxyID, null, null);
+                    }
+                });
+
+                return pw;
+            });
+
+            // Pages that need somebody signed in. They redirect anonymously, so the survey above
+            // could only see a 302 - and a 302 says nothing about whether the view behind it
+            // renders. ZK_RENDERED_VIEWS made that gap countable; these close part of it.
+            failures += await AsModerator(async moderator =>
+            {
+                var signedIn = 0;
+                foreach (var path in new[]
+                         {
+                             "/Users", "/Charts",
+                             // The next layer of pages no request had reached. Every one of these
+                             // renders a view the ZK_RENDERED_VIEWS measurement lists as never
+                             // executed, and each needs a signed-in moderator to get past [Auth].
+                             "/Users/ReportLog", "/Users/MassBan", "/Users/ReportToAdmin/1",
+                             "/Admin/TraceLogs", "/Charts/Ratings", "/Users/AdminUserDetail/1",
+                         })
+                {
+                    var response = await moderator.GetAsync(Url + path);
+                    var html = await response.Content.ReadAsStringAsync();
+                    signedIn += Check(response.IsSuccessStatusCode && html.Contains("</html>"),
+                        path + " renders for a signed-in user (" + (int)response.StatusCode + ", " + html.Length + " bytes)");
+                }
+
+                // /Wiki is NOT a page here, and that is correct rather than a gap. Asked for no
+                // node it looks for a wiki thread, finds none - the fixture has no forum posts -
+                // and sends you to create it. The first version of this check expected HTML and
+                // failed; the behaviour was right and the expectation was wrong.
+                var wiki = await moderator.GetAsync(Url + "/Wiki");
+                signedIn += Check((int)wiki.StatusCode == 302
+                                  && (wiki.Headers.Location?.ToString() ?? "").Contains("/Forum/NewPost"),
+                    "/Wiki with no node offers to create it (" + (int)wiki.StatusCode + " -> " + wiki.Headers.Location + ")");
+
+                return signedIn;
+            });
+
+            // The culture every request runs under. Web.config pins en-US, and the port pinned
+            // nothing - so this asserts the EFFECT, not the setting: a culture that failed to
+            // apply would still be readable somewhere while formatting the wrong way.
+            var culture = await (await client.GetAsync(Url + "/Harness/Culture")).Content.ReadAsStringAsync();
+            failures += Check(culture.StartsWith("en-US|en|"),
+                "requests run under en-US/en, as <globalization> asks (" + culture.Split('|')[0] + "/" + culture.Split('|')[1] + ")");
+            failures += Check(culture.EndsWith("|1234.56|9/29/2026"),
+                "and a number and a date come out the American way (" + string.Join(" ", culture.Split('|').Skip(2)) + ")");
+
+            // An unhandled exception must reach Trace, because that is where the site's own log
+            // comes from - Global.StartApplication puts a ZkServerTraceListener there and
+            // Admin/TraceLogs reads it. ASP.NET Core would otherwise log to ILogger and the site
+            // would never see its own errors.
+            var captured = new System.Text.StringBuilder();
+            var capture = new System.Diagnostics.TextWriterTraceListener(new System.IO.StringWriter(captured));
+            System.Diagnostics.Trace.Listeners.Add(capture);
+            try
+            {
+                var threw = await client.GetAsync(Url + "/Harness/Throw");
+                System.Diagnostics.Trace.Flush();
+                failures += Check((int)threw.StatusCode == 500, "a deliberate failure answers 500 (" + (int)threw.StatusCode + ")");
+                failures += Check(captured.ToString().Contains("harness-deliberate-failure"),
+                    "and it reached Trace, which is where Admin/TraceLogs reads the site's errors from");
+            }
+            finally
+            {
+                System.Diagnostics.Trace.Listeners.Remove(capture);
+            }
+
+            return failures;
+        }
+
         private static async Task<int> CheckDivergedViews(HttpClient client)
         {
             Console.WriteLine();

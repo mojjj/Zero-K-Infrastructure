@@ -163,5 +163,24 @@ namespace ZeroKWeb.Host.Controllers
                 : "signed in as " + ZeroKWeb.Global.Account.Name
                   + " (AccountID " + ZeroKWeb.Global.Account.AccountID
                   + ", AdminLevel " + ZeroKWeb.Global.Account.AdminLevel + ")");
+
+        /// <summary>
+        ///     Throws, so the check that unhandled exceptions reach Trace has something to throw.
+        ///     Deliberately not a real page that happens to fail: /News does fail today, because the
+        ///     fixture has no news, and a check built on that would break the moment someone adds a
+        ///     news row for an unrelated reason.
+        /// </summary>
+        public ActionResult Throw() => throw new InvalidOperationException("harness-deliberate-failure");
+
+        /// <summary>
+        ///     What culture a request actually runs under, and what that does to a number and a
+        ///     date. Web.config pins en-US; nothing in the port did, so this reports the effect
+        ///     rather than the setting - a pinned culture that failed to apply would still read
+        ///     "en-US" somewhere while formatting the wrong way.
+        /// </summary>
+        public ActionResult Culture() => Content(
+            System.Globalization.CultureInfo.CurrentCulture.Name + "|" +
+            System.Globalization.CultureInfo.CurrentUICulture.Name + "|" +
+            1234.56.ToString() + "|" + new DateTime(2026, 9, 29).ToString("d"));
     }
 }

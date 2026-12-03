@@ -78,7 +78,18 @@ namespace ZkData
             var connectionOverride = Environment.GetEnvironmentVariable("ZK_CONNECTION_STRING");
             if (!string.IsNullOrEmpty(connectionOverride)) ZkDataContextConnectionString = connectionOverride;
 
-            ResourceBaseUrl = string.Format("{0}/Resources", BaseSiteUrl);
+            // Which site, for a process that is not it. The mode above picks a BaseSiteUrl per
+            // deployment, and that is right for the website itself and for tools run beside it.
+            // It is not right for a lobby server in another container, which reads map and game
+            // metadata from ResourceBaseUrl and would otherwise ask localhost:44301 - the Local
+            // mode's address for a site that is not there.
+            //
+            // Read after the mode has been applied, so it overrides whichever one is in force -
+            // the same shape and the same placement as ZK_CONNECTION_STRING above.
+            var siteUrlOverride = Environment.GetEnvironmentVariable("ZK_BASE_SITE_URL");
+            if (!string.IsNullOrEmpty(siteUrlOverride)) BaseSiteUrl = siteUrlOverride.TrimEnd('/');
+
+            ResourceBaseUrl = string.Format("{0}/{1}", BaseSiteUrl, ResourceFolder);
             BaseImageUrl = string.Format("{0}/img/", BaseSiteUrl);
             SelfUpdaterBaseUrl = string.Format("{0}/lobby", BaseSiteUrl);
 
@@ -99,7 +110,39 @@ namespace ZkData
         public static string DefaultChobbyTag => Mode == ModeType.Live ? "zkmenu:stable" : "zkmenu:test";
 
 
-        public static string SiteDiskPath = @"c:\projekty\zero-k.info\www";
+        /// <summary>
+        /// The site's own directory on disk - the one holding resources/ and img/. Read by
+        /// MetaDataCache (map and game metadata), MissionUpdater, AutoRegistrator and Fixer.
+        ///
+        /// **The website overwrites this at startup**, in Global.asax's Application_Start:
+        /// <c>GlobalConst.SiteDiskPath = MapPath("~")</c>. So inside the web application the
+        /// default below never applies, and it never had to be right.
+        ///
+        /// It applies to every OTHER process, and that set is growing. The lobby server reads it
+        /// through MetaDataCache.ServerGetMod/ServerGetMap when a battle opens - which worked
+        /// only because the lobby server ran INSIDE the website's IIS worker and inherited that
+        /// assignment. A standalone one does not, on any platform, and off Windows this string is
+        /// not a path at all: no c: drive, and a backslash is an ordinary filename character.
+        ///
+        /// ZK_SITE_DISK_PATH sets it, in the same shape and for the same reason as
+        /// ZK_CONNECTION_STRING below: the only way to point a deployment at the right directory
+        /// without editing source. Off Windows there is no sensible guess - the site's directory
+        /// is wherever it was deployed - so the default is empty rather than invented, and
+        /// MetaDataCache says so instead of quietly finding nothing.
+        /// </summary>
+        public static string SiteDiskPath = DefaultSiteDiskPath();
+
+        static string DefaultSiteDiskPath()
+        {
+            var configured = Environment.GetEnvironmentVariable("ZK_SITE_DISK_PATH");
+            if (!string.IsNullOrEmpty(configured)) return configured;
+
+            // Kept exactly on Windows: AutoRegistrator and Fixer are run by hand from a checkout
+            // there, and this is the path they have always meant.
+            if (Environment.OSVersion.Platform != PlatformID.Unix) return @"c:\projekty\zero-k.info\www";
+
+            return "";
+        }
 
 
         public const int ZkLobbyUserCpu = 6667;
