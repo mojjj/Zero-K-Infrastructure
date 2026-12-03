@@ -72,6 +72,30 @@ jobs:
       - name: Check no action writes on a GET
         run: ./tools/check-get-writes.py
 
+      # The third side of it. The two above read forms and database calls; a state change that
+      # happens on the LOBBY SERVER is invisible to both, and four actions were reachable by GET
+      # that way - one of them posting a chat message in the visitor's name.
+      - name: Check no action changes the lobby on a GET
+        run: ./tools/check-lobby-writes.py
+
+      # Model binding fills every public settable property it finds a form field for, so an
+      # entity handed straight to InsertOnSubmit lets the request choose every column. Clan
+      # creation did, and the column that mattered was ForumThreadID.
+      - name: Check no action writes a request-bound entity whole
+        run: ./tools/check-model-binding.py
+
+      # Several places print a player name into HTML without encoding it, and say in a comment
+      # that they need not because the charset is validated server-side. This is what keeps that
+      # premise true: one door, Account.SetName, and nothing going round it.
+      - name: Check a player name only arrives through Account.SetName
+        run: ./tools/check-name-invariant.py
+
+      # The two JSON endpoints that replaced the WCF services dispatch on `dynamic`, so a request
+      # class with no handler is a runtime error the compiler cannot see - and the callers are
+      # shipped game clients that cannot be redeployed with the server.
+      - name: Check both JSON endpoints serve their whole contract
+        run: ./tools/check-service-contracts.py
+
       - name: Check every C# file is in a project
         run: ./tools/check-orphaned-sources.py
 

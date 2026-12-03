@@ -62,6 +62,8 @@ namespace ZeroKWeb.Views.Forum
 
 
 
+        [HttpPost]
+        [ValidateAntiForgeryToken]
         public ActionResult RevertTo(int id, bool? isAfter = false) {
             var db = new ZkDataContext();
             var edit = db.ForumPostEdits.Find(id);

@@ -879,6 +879,15 @@ namespace ZeroKWeb.Host
                 failures += await CheckWebLobbyFlag();
                 failures += await CheckWebApi();
                 failures += await CheckTooltipsAndUnvisitedPages();
+                failures += await CheckAjaxLayoutAndLobbyViews();
+                failures += await CheckGetSurface();
+                failures += await CheckClosedGetWrites();
+                failures += await CheckIpnVerification();
+                failures += await CheckForumPostToken();
+                failures += await CheckCampaignTooltip();
+                failures += await CheckTransactionScopes();
+                failures += await CheckNewsFeed();
+                failures += await CheckEventMarkup();
                 failures += await CheckPlanetWarsMatchMaker();
 
                 Console.WriteLine();
@@ -2457,6 +2466,1176 @@ namespace ZeroKWeb.Host
         }
 
         /// <summary>
+        /// The two GET-writes that were closed, asserted shut from the outside.
+        ///
+        /// tools/check-get-writes.py reads the source and is satisfied by an attribute; this asks
+        /// the running site, which is the only thing that can say the routing agrees. Both were
+        /// plain [Auth] GETs until the check learned to follow a call one level deeper and found
+        /// the write it had been looking straight past:
+        ///
+        ///   /Factions/LeaveFaction    PerformLeaveFaction drops your roles, releases your
+        ///                             planets and resets your quotas
+        ///   /PostHistory/RevertTo     reverts a forum post through ForumController.SubmitPost
+        ///
+        /// Anonymous on purpose. A 405 says the ROUTE refuses the verb, which is the property
+        /// being asserted; signing in first would let a 302 from [Auth] pass for the same thing
+        /// and prove nothing about the method.
+        /// </summary>
+        private static async Task<int> CheckClosedGetWrites()
+        {
+            Console.WriteLine();
+            Console.WriteLine("the GET-writes that were closed:");
+
+            var failures = 0;
+            using (var client = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }))
+            {
+                // ForceRatingsUpdate is [Auth(Moderator)] and still answers 405 rather than 302,
+                // which is worth having asserted: an HttpPost constraint is applied when the
+                // action is selected, before any filter runs, so the method is refused without
+                // the request having to say who it is.
+                foreach (var path in new[]
+                         {
+                             "/Factions/LeaveFaction", "/PostHistory/RevertTo?id=1",
+                             "/Admin/ForceRatingsUpdate", "/Engines/MakeDefault?engine=x",
+                         })
+                {
+                    var byLink = await client.GetAsync(Url + path);
+                    failures += Check(byLink.StatusCode == System.Net.HttpStatusCode.MethodNotAllowed,
+                        "  " + path.Split('?')[0] + " is not reachable by GET ("
+                        + (int)byLink.StatusCode + ")");
+                }
+            }
+
+            return failures;
+        }
+
+        /// <summary>
+        /// A PlanetWars event cannot carry markup into the page that renders it raw.
+        ///
+        /// Planetwars/Events.cshtml renders Event.Text with @Html.Raw, which is correct - the
+        /// text IS markup, built by ZkHtmlFormat out of the entities the event names. What was
+        /// not correct is what else reached it. Two routes, and this drives both:
+        ///
+        /// - a plain string argument. SubmitRenamePlanet validates a new name for whitespace and
+        ///   nothing else, and the event is created BEFORE the rename, so the new name arrives
+        ///   as a string and went into the page as markup;
+        /// - ZkHtmlFormat.PrintPlanet. Renaming a second time renders the planet with the first
+        ///   name, through a formatter that did not encode it.
+        ///
+        /// Moderator-only, so this is defence in depth rather than an open door - the point is
+        /// that a moderator account, or whoever has taken one, cannot turn a rename into script
+        /// that runs for every visitor to that page.
+        /// </summary>
+        private static async Task<int> CheckEventMarkup()
+        {
+            Console.WriteLine();
+            Console.WriteLine("a planet rename cannot put markup into the events page:");
+
+            const string payload = "<b>zk-harness-markup</b>";
+
+            return await WithGalaxy(async (galaxyID, planetID, otherPlanetID) =>
+                await AsAccount(AdminLevel.Moderator, async client =>
+                {
+                    var failures = 0;
+                    string originalName, mapName;
+                    using (var db = new ZkDataContext())
+                    {
+                        var planet = db.Planets.Single(x => x.PlanetID == planetID);
+                        originalName = planet.Name;
+                        mapName = db.Resources.First(x => x.TypeID == ResourceType.Map).InternalName;
+                    }
+
+                    async Task<int> Rename(string to)
+                    {
+                        var token = await (await client.GetAsync(Url + "/Harness/Token"))
+                            .Content.ReadAsStringAsync();
+                        var answer = await client.PostAsync(Url + "/Planetwars/SubmitRenamePlanet",
+                            new FormUrlEncodedContent(new[]
+                            {
+                                new KeyValuePair<string, string>("planetID", planetID.ToString()),
+                                new KeyValuePair<string, string>("newName", to),
+                                new KeyValuePair<string, string>("teamSize", "4"),
+                                new KeyValuePair<string, string>("map", mapName),
+                                new KeyValuePair<string, string>("__RequestVerificationToken", token),
+                            }));
+                        return (int)answer.StatusCode;
+                    }
+
+                    try
+                    {
+                        // First: the name arrives as a plain format argument.
+                        var one = await Rename(payload);
+                        failures += Check(one == 302 || one == 200,
+                            "  a planet is renamed to markup (" + one + ")");
+
+                        // Second: the planet now HAS that name, so PrintPlanet renders it.
+                        var two = await Rename("Harness Plain Name");
+                        failures += Check(two == 302 || two == 200,
+                            "  and renamed again, which renders the first name through PrintPlanet ("
+                            + two + ")");
+
+                        using (var db = new ZkDataContext())
+                        {
+                            var texts = db.Events
+                                .Where(x => x.Text.Contains("zk-harness-markup"))
+                                .Select(x => x.Text).ToList();
+                            failures += Check(texts.Count == 2,
+                                "  both events are there to look at (" + texts.Count + ")");
+                            failures += Check(texts.All(x => !x.Contains(payload)),
+                                "  and neither carries the tags through");
+                            failures += Check(texts.All(x => x.Contains("&lt;b&gt;")),
+                                "  they carry the escaped form instead");
+                        }
+                    }
+                    finally
+                    {
+                        using (var db = new ZkDataContext())
+                        {
+                            db.Events.RemoveRange(
+                                db.Events.Where(x => x.Text.Contains("zk-harness-markup")));
+                            db.SaveChanges();
+                            var planet = db.Planets.FirstOrDefault(x => x.PlanetID == planetID);
+                            if (planet != null) planet.Name = originalName;
+                            db.SaveChanges();
+                        }
+                    }
+
+                    return failures;
+                }));
+        }
+
+        /// <summary>
+        /// The RSS feed, with no news and with some.
+        ///
+        /// /News/Index was one of the seven recorded 500s on the bare GET surface, and the reason
+        /// was written down beside it: Model.First() on an empty sequence, because the fixture has
+        /// no news rows. That is not a fixture artefact. It is anonymous, it is the feed readers
+        /// poll, and EVERY deployment starts with an empty News table - so the first thing a new
+        /// Zero-K install serves to a feed reader was a 500, on both stacks.
+        ///
+        /// lastBuildDate is optional in RSS 2.0, so a feed with nothing in it carries none. Asked
+        /// both ways here, because "it is 200 now" would be satisfied by a feed that had quietly
+        /// stopped listing anything.
+        /// </summary>
+        private static async Task<int> CheckNewsFeed()
+        {
+            Console.WriteLine();
+            Console.WriteLine("the RSS feed, which could not render a site with no news:");
+
+            var failures = 0;
+            using (var client = new HttpClient())
+            {
+                var empty = await client.GetAsync(Url + "/News/Index");
+                var emptyXml = await empty.Content.ReadAsStringAsync();
+                failures += Check(empty.IsSuccessStatusCode,
+                    "  /News/Index renders with no news at all (" + (int)empty.StatusCode + ", "
+                    + emptyXml.Length + " bytes)");
+                failures += Check(emptyXml.Contains("<rss") && emptyXml.Contains("</channel>"),
+                    "  and is a whole feed, opened and closed");
+                failures += Check(!emptyXml.Contains("<lastBuildDate>"),
+                    "  with no lastBuildDate, which RSS makes optional");
+                failures += Check(!emptyXml.Contains("<item>"),
+                    "  and no items, which is the honest answer");
+            }
+
+            return failures + await WithNews(async (newsID, title) =>
+            {
+                var inner = 0;
+                using (var client = new HttpClient())
+                {
+                    var filled = await client.GetAsync(Url + "/News/Index");
+                    var xml = await filled.Content.ReadAsStringAsync();
+                    inner += Check(filled.IsSuccessStatusCode,
+                        "  and with a news item (" + (int)filled.StatusCode + ", " + xml.Length + " bytes)");
+                    inner += Check(xml.Contains("<lastBuildDate>"),
+                        "  it carries lastBuildDate again");
+                    inner += Check(xml.Contains(title),
+                        "  and the item is the one that was seeded");
+                }
+                return inner;
+            });
+        }
+
+        /// <summary>
+        /// The three TransactionScope paths that had never run on .NET 9.
+        ///
+        /// System.Transactions promotes an ambient transaction to a DISTRIBUTED one the moment a
+        /// second connection enlists, and .NET 9 cannot do that off Windows - it throws
+        /// PlatformNotSupportedException. Six actions on this site open a TransactionScope.
+        /// Reading them says all six use one connection, so none should promote; reading is not
+        /// running, and three of the six had never been executed by anything here:
+        /// News/PostNews, LobbyNews/PostNews and Planetwars/SubmitRenamePlanet.
+        ///
+        /// Each is asked over HTTP, as a moderator, with a token - and then the DATABASE is asked
+        /// whether the change is there. That second half is the point: a scope whose Complete()
+        /// never ran rolls back silently, and the action redirects either way.
+        /// </summary>
+        private static async Task<int> CheckTransactionScopes()
+        {
+            Console.WriteLine();
+            Console.WriteLine("TransactionScope, on the three paths nothing had ever run:");
+
+            var failures = 0;
+            var title = "Harness News " + Guid.NewGuid().ToString("N").Substring(0, 8);
+
+            // NewsController does ForumCategories.Single(x => x.ForumMode == News), so this needs
+            // EXACTLY one - and seeding one unconditionally is how the first version of this
+            // check failed. A database set up by the migrations already has one; the committed
+            // fixture alone does not. Reuse it when it is there and seed only when it is not,
+            // which is what WithGalaxy does with a round somebody else seeded.
+            int? seededCategory = null;
+            using (var db = new ZkDataContext())
+            {
+                var existing = db.ForumCategories.Count(x => x.ForumMode == ForumMode.News);
+                if (existing > 1)
+                    Console.WriteLine("   ....  " + existing + " News forum categories exist, and"
+                                      + " NewsController.PostNews does Single() - it cannot run");
+                else if (existing == 0)
+                {
+                    var category = new ForumCategory
+                    {
+                        Title = "Harness News Category",
+                        ForumMode = ForumMode.News,
+                    };
+                    db.ForumCategories.Add(category);
+                    db.SaveChanges();
+                    seededCategory = category.ForumCategoryID;
+                }
+            }
+
+            try
+            {
+                failures += await AsAccount(AdminLevel.Moderator, async client =>
+                {
+                    var inner = 0;
+                    var token = await (await client.GetAsync(Url + "/Harness/Token")).Content.ReadAsStringAsync();
+
+                    var posted = await client.PostAsync(Url + "/News/PostNews",
+                        new FormUrlEncodedContent(new[]
+                        {
+                            new KeyValuePair<string, string>("Title", title),
+                            new KeyValuePair<string, string>("Text", "seeded by the harness"),
+                            new KeyValuePair<string, string>("Created", "2026-01-01"),
+                            // Non-nullable DateTimes, both of them. Leaving HeadlineUntil out of
+                            // the form binds it to DateTime.MinValue, which SQL Server's datetime
+                            // cannot hold - "SqlDateTime overflow, must be between 1/1/1753 and
+                            // 12/31/9999" from inside SaveChanges, which reads like a port defect
+                            // and is an incomplete request.
+                            new KeyValuePair<string, string>("HeadlineUntil", "2026-01-02"),
+                            new KeyValuePair<string, string>("__RequestVerificationToken", token),
+                        }));
+                    inner += Check(posted.IsSuccessStatusCode || (int)posted.StatusCode == 302,
+                        "  /News/PostNews ran its scope (" + (int)posted.StatusCode + ")");
+
+                    using (var db = new ZkDataContext())
+                    {
+                        var news = db.News.FirstOrDefault(x => x.Title == title);
+                        inner += Check(news != null, "  and the row committed, so Complete() ran");
+                        inner += Check(news != null && news.ForumThreadID != 0,
+                            "  with the forum thread the same scope created");
+                    }
+                    return inner;
+                });
+
+                var lobbyTitle = "Harness LobbyNews " + Guid.NewGuid().ToString("N").Substring(0, 8);
+                failures += await AsAccount(AdminLevel.Moderator, async client =>
+                {
+                    var inner = 0;
+                    var token = await (await client.GetAsync(Url + "/Harness/Token")).Content.ReadAsStringAsync();
+
+                    var posted = await client.PostAsync(Url + "/LobbyNews/PostNews",
+                        new FormUrlEncodedContent(new[]
+                        {
+                            new KeyValuePair<string, string>("Title", lobbyTitle),
+                            new KeyValuePair<string, string>("Text", "seeded by the harness"),
+                            new KeyValuePair<string, string>("__RequestVerificationToken", token),
+                        }));
+                    // Asserted with or without a lobby server now. It used to be a 500 without
+                    // one: OnNewsChanged() runs after scope.Complete(), so the news was saved,
+                    // the moderator got an error page, and posting again made a second copy of
+                    // news that was already there. The notification is guarded, like the other
+                    // eight calls on this site whose failure must not fail the request.
+                    inner += Check(posted.IsSuccessStatusCode || (int)posted.StatusCode == 302,
+                        "  /LobbyNews/PostNews ran its scope and redirected ("
+                        + (int)posted.StatusCode + ")");
+
+                    int newsID;
+                    using (var db = new ZkDataContext())
+                    {
+                        var row = db.LobbyNews.FirstOrDefault(x => x.Title == lobbyTitle);
+                        inner += Check(row != null,
+                            "  and its row committed, which is what the scope had to do");
+                        if (row == null) return inner;
+                        newsID = row.LobbyNewsID;
+                    }
+
+                    // Deleted through the action rather than the context, because Delete carries
+                    // the same notification after the same completed write - so the tidying up is
+                    // the second half of the test instead of hiding it.
+                    var deleted = await client.PostAsync(Url + "/LobbyNews/Delete",
+                        new FormUrlEncodedContent(new[]
+                        {
+                            new KeyValuePair<string, string>("id", newsID.ToString()),
+                            new KeyValuePair<string, string>("__RequestVerificationToken", token),
+                        }));
+                    inner += Check(deleted.IsSuccessStatusCode || (int)deleted.StatusCode == 302,
+                        "  /LobbyNews/Delete does the same and redirects ("
+                        + (int)deleted.StatusCode + ")");
+
+                    using (var db = new ZkDataContext())
+                    {
+                        var gone = db.LobbyNews.FirstOrDefault(x => x.LobbyNewsID == newsID);
+                        inner += Check(gone == null, "  and the row really is gone");
+                        if (gone != null) { db.LobbyNews.Remove(gone); db.SaveChanges(); }
+                    }
+                    return inner;
+                });
+
+                failures += await WithGalaxy(async (galaxyID, planetID, otherPlanetID) =>
+                    await AsAccount(AdminLevel.Moderator, async client =>
+                    {
+                        var inner = 0;
+                        string originalName, mapName;
+                        int originalTeamSize;
+                        int? originalResourceID;
+                        using (var db = new ZkDataContext())
+                        {
+                            var planet = db.Planets.Single(x => x.PlanetID == planetID);
+                            originalName = planet.Name;
+                            originalTeamSize = planet.TeamSize;
+                            originalResourceID = planet.MapResourceID;
+                            mapName = db.Resources.First(x => x.TypeID == ResourceType.Map).InternalName;
+                        }
+
+                        var renamed = "Harness Renamed " + Guid.NewGuid().ToString("N").Substring(0, 8);
+                        var token = await (await client.GetAsync(Url + "/Harness/Token")).Content.ReadAsStringAsync();
+                        var posted = await client.PostAsync(Url + "/Planetwars/SubmitRenamePlanet",
+                            new FormUrlEncodedContent(new[]
+                            {
+                                new KeyValuePair<string, string>("planetID", planetID.ToString()),
+                                new KeyValuePair<string, string>("newName", renamed),
+                                new KeyValuePair<string, string>("teamSize", "4"),
+                                new KeyValuePair<string, string>("map", mapName),
+                                new KeyValuePair<string, string>("__RequestVerificationToken", token),
+                            }));
+                        inner += Check(posted.IsSuccessStatusCode || (int)posted.StatusCode == 302,
+                            "  /Planetwars/SubmitRenamePlanet ran its scope ("
+                            + (int)posted.StatusCode + ")");
+
+                        using (var db = new ZkDataContext())
+                        {
+                            var planet = db.Planets.Single(x => x.PlanetID == planetID);
+                            inner += Check(planet.Name == renamed, "  and the rename committed");
+                            // planet.Galaxy.IsDirty is set through a lazy-loaded navigation, which
+                            // is the other thing this proves on .NET 9.
+                            inner += Check(planet.Galaxy != null && planet.Galaxy.IsDirty,
+                                "  and the galaxy it reached through a navigation is marked dirty");
+
+                            planet.Name = originalName;
+                            planet.TeamSize = originalTeamSize;
+                            planet.MapResourceID = originalResourceID;
+                            db.SaveChanges();
+                        }
+                        return inner;
+                    }));
+            }
+            finally
+            {
+                using (var db = new ZkDataContext())
+                {
+                    var news = db.News.Where(x => x.Title == title).ToList();
+                    var threadIDs = news.Where(x => x.ForumThreadID != 0)
+                        .Select(x => x.ForumThreadID).ToList();
+                    db.News.RemoveRange(news);
+                    db.SaveChanges();
+
+                    foreach (var threadID in threadIDs)
+                    {
+                        db.ForumPosts.RemoveRange(db.ForumPosts.Where(x => x.ForumThreadID == threadID));
+                        db.ForumThreadLastReads.RemoveRange(
+                            db.ForumThreadLastReads.Where(x => x.ForumThreadID == threadID));
+                        db.SaveChanges();
+                        var thread = db.ForumThreads.FirstOrDefault(x => x.ForumThreadID == threadID);
+                        if (thread != null) { db.ForumThreads.Remove(thread); db.SaveChanges(); }
+                    }
+
+                    if (seededCategory != null)
+                    {
+                        var category = db.ForumCategories.FirstOrDefault(
+                            x => x.ForumCategoryID == seededCategory.Value);
+                        if (category != null) { db.ForumCategories.Remove(category); db.SaveChanges(); }
+                    }
+                }
+            }
+
+            return failures;
+        }
+
+        /// <summary>
+        /// The campaign planet tooltip, which is where the last two unrendered views live.
+        ///
+        /// Home/PlanetTooltipCampaign.cshtml and Shared/PlanetIconCampaign.cshtml had never been
+        /// executed by anything - not here, not in the stack, not by the site, because NOTHING
+        /// emits a `campaignPlanet$` tooltip key. /Home/GetTooltip is anonymous and live all the
+        /// same, so the three ways this threw were reachable by anyone who typed the URL:
+        ///
+        /// - CampaignPlanet.GetColor(Global.Account) read viewer.AccountID, and Global.Account is
+        ///   null for anybody not signed in;
+        /// - PlanetIconCampaign took its map from FirstOrDefault and then dereferenced it three
+        ///   times, so a planet whose map is not a registered Resource threw;
+        /// - and it called Mission.Resources.First(), which throws on a mission with none.
+        ///
+        /// Asked ANONYMOUSLY on purpose: signed in, the first of those three cannot fire, and it
+        /// is the one a visitor would have hit.
+        /// </summary>
+        private static async Task<int> CheckCampaignTooltip()
+        {
+            Console.WriteLine();
+            Console.WriteLine("the campaign planet tooltip, which nothing had ever rendered:");
+
+            return await WithMission(async (missionID, missionName, mutator) =>
+                await WithCampaignPlanet(missionID, async (campaignID, planetID, mapName) =>
+                {
+                    var failures = 0;
+                    var url = Url + "/Home/GetTooltip?key="
+                              + Uri.EscapeDataString("campaignPlanet$" + planetID);
+
+                    using (var client = new HttpClient())
+                    {
+                        var complete = await client.GetAsync(url);
+                        var completeHtml = await complete.Content.ReadAsStringAsync();
+                        failures += Check(complete.IsSuccessStatusCode,
+                            "  it renders for a visitor who is not signed in ("
+                            + (int)complete.StatusCode + ", " + completeHtml.Length + " bytes)");
+                        failures += Check(completeHtml.Contains("Harness Campaign Planet"),
+                            "  and is the planet that was asked for");
+                        failures += Check(completeHtml.Contains("/img/planets/"),
+                            "  with the planet icon PlanetIconCampaign draws");
+
+                        // The map the planet names stops existing. FirstOrDefault says that is a
+                        // thing that happens; three dereferences said otherwise.
+                        using (var db = new ZkDataContext())
+                        {
+                            db.CampaignPlanets.Single(x => x.CampaignID == campaignID
+                                                            && x.PlanetID == planetID)
+                                .DisplayedMap = "harness_no_such_map";
+                            db.SaveChanges();
+                        }
+
+                        var missing = await client.GetAsync(url);
+                        var missingHtml = await missing.Content.ReadAsStringAsync();
+                        failures += Check(missing.IsSuccessStatusCode,
+                            "  and still renders when its map is not a registered Resource ("
+                            + (int)missing.StatusCode + ", " + missingHtml.Length + " bytes)");
+                        failures += Check(missingHtml.Contains("Harness Campaign Planet"),
+                            "  with the rest of the tooltip intact, icon and map box simply absent");
+                        failures += Check(!missingHtml.Contains("/img/planets/"),
+                            "  ... and the icon really is the part that went");
+                    }
+
+                    // Recorded rather than asserted, because fixing it is a decision and not a
+                    // translation: the action looks the planet up with
+                    // Single(x => x.PlanetID == id) and the primary key is (CampaignID, PlanetID).
+                    // One campaign exists, so it works; a second campaign numbering its planets
+                    // from 1 as this one does makes every campaign tooltip throw, and the key
+                    // carries no campaign to choose by.
+                    Console.WriteLine("   ....  HomeController looks this up by PlanetID alone,"
+                                      + " and the key is (CampaignID, PlanetID) - a second"
+                                      + " campaign reusing a planet id breaks every one of these");
+                    return failures;
+                }));
+        }
+
+        /// <summary>
+        /// A campaign with one planet on it, pointing at a mission, and the fixture's own map
+        /// attached to that mission so the icon has something to measure itself against.
+        /// </summary>
+        private static async Task<int> WithCampaignPlanet(
+            int missionID, Func<int, int, string, Task<int>> body)
+        {
+            int campaignID;
+            const int planetID = 1;
+            string mapName;
+            int resourceID;
+            int? restoreMissionID;
+
+            using (var db = new ZkDataContext())
+            {
+                var map = db.Resources.OrderBy(x => x.ResourceID).First();
+                resourceID = map.ResourceID;
+                mapName = map.InternalName;
+                restoreMissionID = map.MissionID;
+                // Gives Mission.Resources one element, so the icon's centring arithmetic runs
+                // with a real size rather than only through its empty-collection branch.
+                map.MissionID = missionID;
+
+                var campaign = new Campaign
+                {
+                    Name = "Harness Campaign",
+                    Description = "seeded by the harness",
+                    MapWidth = 100,
+                    MapHeight = 100,
+                    MapImageName = "harness.jpg",
+                };
+                db.Campaigns.Add(campaign);
+                db.SaveChanges();
+                campaignID = campaign.CampaignID;
+
+                db.CampaignPlanets.Add(new CampaignPlanet
+                {
+                    CampaignID = campaignID,
+                    PlanetID = planetID,
+                    Name = "Harness Campaign Planet",
+                    MissionID = missionID,
+                    X = 0.5,
+                    Y = 0.5,
+                    StartsUnlocked = true,
+                    DisplayedMap = mapName,
+                    Description = "a planet the harness made",
+                });
+                db.SaveChanges();
+            }
+
+            try
+            {
+                return await body(campaignID, planetID, mapName);
+            }
+            finally
+            {
+                using (var db = new ZkDataContext())
+                {
+                    var map = db.Resources.FirstOrDefault(x => x.ResourceID == resourceID);
+                    if (map != null) map.MissionID = restoreMissionID;
+
+                    var planet = db.CampaignPlanets.FirstOrDefault(
+                        x => x.CampaignID == campaignID && x.PlanetID == planetID);
+                    if (planet != null) db.CampaignPlanets.Remove(planet);
+                    db.SaveChanges();
+
+                    var campaign = db.Campaigns.FirstOrDefault(x => x.CampaignID == campaignID);
+                    if (campaign != null) { db.Campaigns.Remove(campaign); db.SaveChanges(); }
+                }
+            }
+        }
+
+        /// <summary>
+        /// The forum's own form, posted the way a browser posts it - and refused without the token.
+        ///
+        /// /Forum/SubmitPost was [HttpPost] with no [ValidateAntiForgeryToken] while both forms
+        /// that post to it emitted @Html.AntiForgeryToken() on every page. The token was sent and
+        /// thrown away, so an auto-submitting cross-site form could write a post, start a thread
+        /// or edit one as the visitor - and both CSRF checks passed, one seeing a token in the
+        /// view and the other seeing [HttpPost] and stopping there.
+        ///
+        /// Nothing in this harness had ever posted to it. 209 checks and the site's most-used
+        /// write was reached only by rendering the page that holds the form, which is why adding
+        /// [ValidateAntiForgeryToken] changed no result anywhere: there was nothing to change.
+        ///
+        /// The token is scraped from the REAL form rather than taken from /Harness/Token,
+        /// because the half that was decorative is the form's own token. If the form stopped
+        /// emitting one, a harness-issued token would hide it.
+        /// </summary>
+        private static async Task<int> CheckForumPostToken()
+        {
+            Console.WriteLine();
+            Console.WriteLine("a forum post carries a token that is actually checked:");
+
+            // (threadID, postID), which is what WithForumThread passes - not (categoryID,
+            // threadID). Reading it the wrong way round aimed the post at a thread id that was
+            // really a post id, and the first run passed anyway because the two numbers happened
+            // to collide in that database. Reloading the fixture is what separated them.
+            return await WithForumThread(async (threadID, postID) =>
+                await AsAccount(AdminLevel.None, async client =>
+                {
+                    var failures = 0;
+                    var text = "Harness token post " + Guid.NewGuid().ToString("N");
+
+                    var form = await client.GetAsync(Url + "/Forum/NewPost?threadID=" + threadID);
+                    var formHtml = await form.Content.ReadAsStringAsync();
+                    // Asserted before the token is looked for, because "no token on the page" and
+                    // "no page" read the same in a scrape and are not the same fault. Finding out
+                    // which cost a run.
+                    failures += Check(form.IsSuccessStatusCode,
+                        "  the new-post form renders (" + (int)form.StatusCode + ", "
+                        + formHtml.Length + " bytes)");
+                    var token = System.Text.RegularExpressions.Regex.Match(formHtml,
+                        "name=\"__RequestVerificationToken\"[^>]*value=\"([^\"]+)\"").Groups[1].Value;
+                    failures += Check(!string.IsNullOrEmpty(token),
+                        "  and emits an anti-forgery token");
+
+                    var without = await client.PostAsync(Url + "/Forum/SubmitPost",
+                        new FormUrlEncodedContent(new[]
+                        {
+                            new KeyValuePair<string, string>("threadID", threadID.ToString()),
+                            new KeyValuePair<string, string>("text", text),
+                        }));
+                    failures += Check(without.StatusCode == System.Net.HttpStatusCode.BadRequest,
+                        "  a post with no token is refused (" + (int)without.StatusCode + ")");
+
+                    var with = await client.PostAsync(Url + "/Forum/SubmitPost",
+                        new FormUrlEncodedContent(new[]
+                        {
+                            new KeyValuePair<string, string>("threadID", threadID.ToString()),
+                            new KeyValuePair<string, string>("text", text),
+                            new KeyValuePair<string, string>("__RequestVerificationToken", token),
+                        }));
+                    failures += Check(with.IsSuccessStatusCode || (int)with.StatusCode == 302,
+                        "  and one that carries the form's own token is accepted ("
+                        + (int)with.StatusCode + ")");
+
+                    // The refusal is only worth having if the acceptance really wrote. A
+                    // [ValidateAntiForgeryToken] that rejected everything would satisfy the
+                    // refusal, and a 302 says nothing about what happened behind it.
+                    //
+                    // It does NOT establish that the untokened post wrote nothing, and saying so
+                    // would be wrong: with the attribute removed this still reads 1, because the
+                    // two attempts carry identical text and the forum merges a repeat of the
+                    // last post. The refusal above is what measures the refusal.
+                    using (var db = new ZkDataContext())
+                    {
+                        var written = db.ForumPosts.Where(x => x.ForumThreadID == threadID
+                                                               && x.Text == text).ToList();
+                        failures += Check(written.Count == 1,
+                            "  and the accepted post really is in the thread ("
+                            + written.Count + " found)");
+                        if (written.Count > 0)
+                        {
+                            db.ForumPosts.RemoveRange(written);
+                            db.SaveChanges();
+                        }
+                    }
+
+                    return failures;
+                }));
+        }
+
+        /// <summary>
+        /// A PayPal notification is acted on only once PayPal has confirmed it sent one.
+        ///
+        /// /Contributions/Ipn is anonymous and has to be - PayPal is the caller and carries no
+        /// cookie or token - so the one thing standing between a stranger and the contributions
+        /// table is the postback that asks PayPal whether the notification is real. That postback
+        /// used to happen AFTER the write. Every field is sender-chosen, so a single unauthenticated
+        /// request put a Contribution of any size under any name on the public /Contributions page,
+        /// set HasKudos on whatever account the item code named, mailed a working redeem code from
+        /// the team address to an address of the sender's choosing, and announced "WOOHOO! New
+        /// contribution" in the public zk lobby channel. PayPal then said no, and the remedy was a
+        /// comment on the row.
+        ///
+        /// Asked through HTTP rather than by calling ImportIpnPayment, because the method is only
+        /// half of it: the handler took a GET until now, and ReadIpnRequest has to hand PayPal the
+        /// same bytes it parsed the fields from.
+        ///
+        /// The POSITIVE CONTROL is the part that matters. A notification that writes nothing is
+        /// also what an exception looks like - no contribution jar, a null account, SMTP refusing
+        /// the thank-you mail - so "nothing was written" on its own would pass just as well with
+        /// the fix absent and the seeding broken. The confirmed notification has to put a row in.
+        /// </summary>
+        private static async Task<int> CheckIpnVerification()
+        {
+            Console.WriteLine();
+            Console.WriteLine("a PayPal notification is acted on only once PayPal confirms it:");
+
+            var failures = 0;
+
+            using (var client = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }))
+            {
+                var byLink = await client.GetAsync(Url + "/Contributions/Ipn");
+                failures += Check(byLink.StatusCode == System.Net.HttpStatusCode.MethodNotAllowed,
+                    "  /Contributions/Ipn is not reachable by GET (" + (int)byLink.StatusCode + ")");
+            }
+
+            return failures + await WithContributionJar(async (jarID, accountID) =>
+            {
+                var inner = 0;
+                var paypal = ZeroKWeb.Global.PayPalInterface;
+                var realVerifier = paypal.Verifier;
+
+                // The alerts the two paths raise, kept rather than printed, so the check can say
+                // that the rejection was reported and not merely silent.
+                var alerts = new List<string>();
+                Action<string> collect = a => { lock (alerts) alerts.Add(a); };
+                paypal.Error += collect;
+
+                try
+                {
+                    foreach (var confirmed in new[] { false, true })
+                    {
+                        paypal.Verifier = _ => confirmed;
+
+                        var txn = "HARNESS-" + Guid.NewGuid().ToString("N");
+                        using (var client = new HttpClient())
+                        {
+                            var body = new FormUrlEncodedContent(new[]
+                            {
+                                new KeyValuePair<string, string>("payment_date", "12:00:00 Jan 01, 2026 PST"),
+                                new KeyValuePair<string, string>("first_name", "Harness"),
+                                new KeyValuePair<string, string>("last_name", "Sender"),
+                                new KeyValuePair<string, string>("payment_status", "Completed"),
+                                // EUR on purpose: any other currency goes through ConvertToEuros,
+                                // which fetches an http:// rate service that has not existed for
+                                // years, and the throw would be indistinguishable from the fix.
+                                new KeyValuePair<string, string>("mc_currency", "EUR"),
+                                new KeyValuePair<string, string>("mc_gross", "1000"),
+                                new KeyValuePair<string, string>("mc_fee", "0"),
+                                new KeyValuePair<string, string>("payer_email", "harness@example.invalid"),
+                                new KeyValuePair<string, string>("txn_id", txn),
+                                new KeyValuePair<string, string>("item_name", "Harness"),
+                                // The account the sender nominates. Nothing proves it is theirs.
+                                new KeyValuePair<string, string>("item_number",
+                                    "ZK_ID_" + accountID + "_JAR_" + jarID),
+                            });
+                            var answer = await client.PostAsync(Url + "/Contributions/Ipn", body);
+                            inner += Check(answer.IsSuccessStatusCode,
+                                "  a POSTed notification reaches the handler ("
+                                + (int)answer.StatusCode + ")");
+                        }
+
+                        using (var db = new ZkDataContext())
+                        {
+                            var row = db.Contributions.FirstOrDefault(x => x.PayPalTransactionID == txn);
+                            var kudos = db.Accounts.First(x => x.AccountID == accountID).HasKudos;
+
+                            if (confirmed)
+                            {
+                                inner += Check(row != null,
+                                    "  a notification PayPal CONFIRMS is recorded");
+                                inner += Check(kudos, "  ... and the named account is given kudos");
+                            }
+                            else
+                            {
+                                inner += Check(row == null,
+                                    "  a notification PayPal DENIES records no contribution");
+                                inner += Check(!kudos,
+                                    "  ... and gives the named account nothing");
+                                inner += Check(alerts.Any(x => x.Contains(txn)),
+                                    "  ... and is reported with its details, not dropped");
+                            }
+
+                            if (row != null) { db.Contributions.Remove(row); db.SaveChanges(); }
+                        }
+                    }
+                }
+                finally
+                {
+                    paypal.Error -= collect;
+                    paypal.Verifier = realVerifier;
+                }
+
+                return inner;
+            });
+        }
+
+        /// <summary>
+        /// A default contribution jar, which the fixture has none of - AddPayPalContribution reads
+        /// `jar.IsDefault` with no null guard, so without one every notification throws on its way
+        /// in and writes nothing, whatever the verification said.
+        /// </summary>
+        private static async Task<int> WithContributionJar(Func<int, int, Task<int>> body)
+        {
+            int jarID, accountID;
+            bool restoreKudos;
+
+            using (var db = new ZkDataContext())
+            {
+                var account = db.Accounts.OrderBy(a => a.AccountID).First();
+                accountID = account.AccountID;
+                restoreKudos = account.HasKudos;
+                account.HasKudos = false;
+
+                var jar = new ContributionJar
+                {
+                    Name = "Harness Jar",
+                    IsDefault = true,
+                    GuarantorAccountID = accountID,
+                    TargetGrossEuros = 1,
+                };
+                db.ContributionJars.Add(jar);
+                db.SaveChanges();
+                jarID = jar.ContributionJarID;
+            }
+
+            try
+            {
+                return await body(jarID, accountID);
+            }
+            finally
+            {
+                using (var db = new ZkDataContext())
+                {
+                    foreach (var left in db.Contributions.Where(x => x.ContributionJarID == jarID).ToList())
+                        db.Contributions.Remove(left);
+                    db.SaveChanges();
+
+                    var jar = db.ContributionJars.FirstOrDefault(x => x.ContributionJarID == jarID);
+                    if (jar != null) db.ContributionJars.Remove(jar);
+
+                    var account = db.Accounts.FirstOrDefault(x => x.AccountID == accountID);
+                    if (account != null) account.HasKudos = restoreKudos;
+                    db.SaveChanges();
+                }
+            }
+        }
+
+        /// <summary>
+        /// Every action a stranger can reach with a bare GET, asked for, and the ones that answer
+        /// 500 pinned against a recorded list.
+        ///
+        /// HOSTING.md carried this as a SURVEY, done by hand on 2026-09-29: 207 actions, 86
+        /// GET-able with no required argument, of which seven answered 500 for reasons written
+        /// down one by one. That was useful once and then went stale the moment anything changed -
+        /// and plenty has. /Replays/Download is a 404 now rather than a 500, seven routes exist
+        /// that did not, and a page that had never been reached by an account that could play
+        /// PlanetWars turned out to throw the first time one did.
+        ///
+        /// A number in a document decays; a list in a check does not. This finds the actions by
+        /// REFLECTION over the linked controllers rather than from a list, so an action added
+        /// tomorrow is surveyed tomorrow, and compares the 500s against tools/get-surface-500s.txt.
+        /// Either direction fails: a new 500 is a regression, and one that stopped is a fix
+        /// somebody should record rather than silently absorb.
+        ///
+        /// Anonymous, because that is the surface a stranger has. [Auth] answering 302 is the
+        /// right answer and counts as one.
+        /// </summary>
+        private static async Task<int> CheckGetSurface()
+        {
+            Console.WriteLine();
+            Console.WriteLine("the GET surface a stranger can reach:");
+
+            var paths = new List<string>();
+            foreach (var type in typeof(Program).Assembly.GetTypes())
+            {
+                if (!typeof(Controller).IsAssignableFrom(type) || type.IsAbstract) continue;
+                if (!type.Name.EndsWith("Controller")) continue;
+
+                // The harness's own controller is not the site's surface, and it is gated off in
+                // a deployment anyway.
+                var controller = type.Name.Substring(0, type.Name.Length - "Controller".Length);
+                if (controller == "Harness") continue;
+
+                foreach (var method in type.GetMethods(System.Reflection.BindingFlags.Public
+                                                       | System.Reflection.BindingFlags.Instance
+                                                       | System.Reflection.BindingFlags.DeclaredOnly))
+                {
+                    if (method.IsSpecialName || method.GetBaseDefinition() != method) continue;
+
+                    var returns = method.ReturnType;
+                    var isAction = typeof(IActionResult).IsAssignableFrom(returns)
+                                   || typeof(ActionResult).IsAssignableFrom(returns)
+                                   || (returns.IsGenericType
+                                       && typeof(Task).IsAssignableFrom(returns)
+                                       && (typeof(IActionResult).IsAssignableFrom(returns.GetGenericArguments()[0])
+                                           || typeof(ActionResult).IsAssignableFrom(returns.GetGenericArguments()[0])));
+                    if (!isAction) continue;
+
+                    // Only what a bare GET can reach: every parameter has to be optional or
+                    // bindable from nothing. A required int is not a GET surface, it is a 500
+                    // about model binding and says nothing about the action.
+                    if (method.GetParameters().Any(x => !x.IsOptional && x.ParameterType.IsValueType
+                                                        && Nullable.GetUnderlyingType(x.ParameterType) == null))
+                        continue;
+
+                    paths.Add("/" + controller + "/" + method.Name);
+                }
+            }
+
+            paths.Sort(StringComparer.Ordinal);
+
+            var byStatus = new Dictionary<int, int>();
+            var broke = new List<string>();
+            using (var client = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }))
+            {
+                foreach (var path in paths)
+                {
+                    int status;
+                    try
+                    {
+                        status = (int)(await client.GetAsync(Url + path)).StatusCode;
+                    }
+                    catch (Exception)
+                    {
+                        // A connection reset is not a status; recorded as one so the survey does
+                        // not stop at the first endpoint that drops the connection.
+                        status = 0;
+                    }
+
+                    byStatus[status] = byStatus.TryGetValue(status, out var seen) ? seen + 1 : 1;
+                    if (status == 500 || status == 0) broke.Add(path);
+                }
+            }
+
+            Console.WriteLine("   ....  " + paths.Count + " actions a bare GET can reach: "
+                              + string.Join(", ", byStatus.OrderBy(x => x.Key)
+                                                          .Select(x => x.Value + " x " + (x.Key == 0 ? "no reply" : x.Key.ToString()))));
+
+            var newly = broke.Where(x => !SurfaceFiveHundreds.Contains(x)).ToList();
+            var fixedUp = SurfaceFiveHundreds.Where(x => !broke.Contains(x)).ToList();
+
+            // A NEW one is a regression wherever it appears, so this is asked in both
+            // environments.
+            var failures = Check(newly.Count == 0,
+                "  no action answers 500 that did not before"
+                + (newly.Count == 0 ? "" : " (" + string.Join(", ", newly) + ")"));
+
+            // One that STOPPED is a fix worth recording rather than silently absorbing - but only
+            // against the fixture the list describes. With a lobby server attached the round is
+            // already seeded, so the two Planetwars pages answer 200 and the set differs by
+            // design rather than by regression. Asking there would be asking the wrong question.
+            if (ZeroKWeb.Global.LobbyApi != null)
+            {
+                Console.WriteLine("   ....  and the list is not checked the other way here - a seeded"
+                                  + " PlanetWars round makes two of its entries answer 200, by design");
+                return failures;
+            }
+
+            failures += Check(fixedUp.Count == 0,
+                "  and none of the recorded ones stopped"
+                + (fixedUp.Count == 0 ? "" : " (" + string.Join(", ", fixedUp)
+                   + " - fixed? record it in SurfaceFiveHundreds)"));
+
+            return failures;
+        }
+
+        /// <summary>
+        /// The actions a bare anonymous GET reaches that answer 500, and why each one does.
+        ///
+        /// IN SOURCE rather than in a file beside the other baselines, and that is not a
+        /// preference. This check also runs inside the site container, where there is no
+        /// repository to read: the published image is /app and tools/ is not in it. The first
+        /// version read tools/get-surface-500s.txt, worked here, and threw
+        /// DirectoryNotFoundException the moment tools/stack.sh ran it.
+        ///
+        /// NONE OF THESE IS A PORT DEFECT. Each fails identically on MVC 5, and each is here
+        /// because a bare GET is not how the action is called - a property of the survey rather
+        /// than of the site.
+        /// </summary>
+        private static readonly HashSet<string> SurfaceFiveHundreds = new HashSet<string>(StringComparer.Ordinal)
+        {
+            // Want an argument a bare GET does not give them; Single()/First() on no match. Each
+            // is reached properly by a check of its own elsewhere in this file.
+            "/Forum/DeletePostPrompt",
+            "/Forum/GetPostList",
+            "/Home/GetTooltip",
+            "/Missions/File",
+
+            // Galaxies.Single(x => x.IsDefault) against a fixture with no galaxy. These two are
+            // the reason the "stopped" half of this check is asked only without a lobby server:
+            // tools/stack.sh seeds a PlanetWars round before it starts one, so over there both
+            // answer 200 and the set legitimately differs.
+            "/Planetwars/Index",
+            "/Planetwars/Minimap",
+        };
+
+        /// <summary>
+        /// The layout every ajax request is supposed to get, and the lobby pages nothing asked for.
+        ///
+        /// _ViewStart.cshtml chooses between three layouts, and one of its branches had never been
+        /// taken:
+        ///
+        ///     if (ViewContext.IsChildActionCompat())        Layout = null;
+        ///     else if (Request.IsAjaxRequest())             Layout = "_AjaxLayout.cshtml";
+        ///     else                                          Layout = "_SiteLayout.cshtml";
+        ///
+        /// _AjaxLayout is two lines - a head section and RenderBody - so a request that should get
+        /// it and gets _SiteLayout instead comes back as a whole web page wrapped around what was
+        /// meant to be a fragment. Mvc5RequestCompat.IsAjaxRequest reads the X-Requested-With
+        /// header and is the only thing standing between those two outcomes, and NOTHING had ever
+        /// called it in the place where it decides something.
+        ///
+        /// Asserted in BOTH directions on the same URL, because either alone is weak: a port that
+        /// always answered the site layout would pass "the plain request is a whole page", and one
+        /// that never did would pass "the ajax request is not".
+        ///
+        /// The lobby pages are the ordinary kind of gap - nothing requested them. Two of the three
+        /// need only a signed-in visitor. LobbyChatMessages needs a lobby server, because its
+        /// action asks Global.LobbyApi.CanJoinChannel before choosing a view, so it is skipped
+        /// here with the wording tools/stack.sh looks for rather than failed.
+        /// </summary>
+        private static async Task<int> CheckAjaxLayoutAndLobbyViews()
+        {
+            Console.WriteLine();
+            Console.WriteLine("the ajax layout, and the lobby's own pages:");
+
+            var failures = 0;
+            using (var client = new HttpClient())
+            {
+                const string path = "/Home/NotLoggedIn";
+
+                var plain = await (await client.GetAsync(Url + path)).Content.ReadAsStringAsync();
+                failures += Check(plain.Contains("</html>"),
+                    "  " + path + " is a whole page to an ordinary request (" + plain.Length + " bytes)");
+
+                var request = new HttpRequestMessage(HttpMethod.Get, Url + path);
+                request.Headers.Add("X-Requested-With", "XMLHttpRequest");
+                var ajax = await (await client.SendAsync(request)).Content.ReadAsStringAsync();
+
+                failures += Check(!ajax.Contains("</html>") && ajax.Length < plain.Length,
+                    "  and a FRAGMENT to an ajax one, which is _ViewStart taking the _AjaxLayout "
+                    + "branch (" + ajax.Length + " bytes)");
+            }
+
+            // /Forum/Preview, which is the BBCode parser with no page around it. The view is two
+            // lines - @model string and @Html.BBCode(Model) - so what comes back IS the parser's
+            // output, and the action carries [ValidateInput(false)], meaning it takes whatever is
+            // sent.
+            //
+            // Worth more than one more rendered view. Html.BBCode is one of the thirty helpers
+            // that exist TWICE - MVC 5 compiles HtmlHelperExtensions.cs and ASP.NET Core compiles
+            // HtmlHelperExtensions.Ported.cs - and that pair has already drifted once in exactly
+            // this way: two encoding fixes reached the MVC 5 copies and not the ported ones, so
+            // the .NET 9 site carried two vulnerabilities the site it replaces had fixed. This is
+            // the parser's own endpoint, and nothing had ever asked it anything.
+            using (var client = new HttpClient())
+            {
+                var markup = await (await client.GetAsync(
+                    Url + "/Forum/Preview?text=" + Uri.EscapeDataString("[b]bold[/b]")))
+                    .Content.ReadAsStringAsync();
+                // <strong>, not <b> - which is what the parser actually emits, and what the first
+                // version of this check guessed wrong.
+                failures += Check(markup.Contains("<strong>bold</strong>"),
+                    "  /Forum/Preview parses BBCode rather than echoing it");
+
+                // The half with teeth. A tag the parser does NOT know has to come back as text,
+                // not as a tag - the endpoint turns off request validation, so nothing upstream
+                // is going to catch it either.
+                const string attack = "<script>alert(1)</script>";
+                var hostile = await (await client.GetAsync(
+                    Url + "/Forum/Preview?text=" + Uri.EscapeDataString(attack)))
+                    .Content.ReadAsStringAsync();
+
+                // BOTH directions, and on the exact string rather than on "<script>". The page
+                // around the fragment is a real page with the site's own script tags in it, so
+                // asking whether it contains "<script>" anywhere answers yes for every response
+                // and tests nothing - which is what the first version of this did.
+                failures += Check(hostile.Contains("&lt;script&gt;alert(1)&lt;/script&gt;"),
+                    "  and encodes a script tag rather than passing it through");
+                failures += Check(!hostile.Contains(attack),
+                    "  with the raw tag nowhere in the response");
+            }
+
+            // The planet image picker, which is a moderator page over a map the fixture already
+            // has. It lists the files in img/planets off disk, so it also says that MapPath
+            // resolves to somewhere real from a linked controller - which is the half of this
+            // that is not just one more rendered view.
+            failures += await AsModerator(async moderator =>
+            {
+                int resourceID;
+                using (var db = new ZkDataContext())
+                    resourceID = db.Resources.OrderBy(x => x.ResourceID).First().ResourceID;
+
+                var page = await moderator.GetAsync(Url + "/Maps/PlanetImageSelect?resourceID=" + resourceID);
+                var html = await page.Content.ReadAsStringAsync();
+                return Check(page.IsSuccessStatusCode && html.Contains("Remove planet"),
+                    "  /Maps/PlanetImageSelect renders for a moderator (" + (int)page.StatusCode
+                    + ", " + html.Length + " bytes)");
+            });
+
+            // Clans/JoinClan, which renders on the FAILURE path and only there:
+            //
+            //     if (!string.IsNullOrEmpty(clan.Password) && clan.Password != password)
+            //         return View(clan.ClanID);
+            //
+            // A right password joins the clan and redirects, so the only way to see this view is
+            // to get the password wrong - which is also the only way to ask for it without
+            // writing to the database.
+            //
+            // Seeded OUTSIDE WithFactionAndClan on purpose: Clan.CanJoin refuses an account that
+            // is already in a clan (Clan.cs:59), and that helper puts the harness account in one.
+            failures += await WithPasswordedClan(async clanID =>
+                await AsAccount(AdminLevel.None, async joiner =>
+                {
+                    var token = await (await joiner.GetAsync(Url + "/Harness/Token")).Content.ReadAsStringAsync();
+                    var attempt = await joiner.PostAsync(Url + "/Clans/JoinClan/" + clanID,
+                        new FormUrlEncodedContent(new[]
+                        {
+                            new KeyValuePair<string, string>("__RequestVerificationToken", token),
+                            new KeyValuePair<string, string>("password", "not-the-password"),
+                        }));
+                    var html = await attempt.Content.ReadAsStringAsync();
+
+                    var rendered = Check(attempt.IsSuccessStatusCode
+                                         && html.Contains("Password to join the clan"),
+                        "  a wrong clan password renders Clans/JoinClan.cshtml ("
+                        + (int)attempt.StatusCode + ")");
+
+                    // And it did NOT join, which is what makes asking safe to do twice.
+                    using (var db = new ZkDataContext())
+                    {
+                        var joined = db.Accounts.OrderBy(a => a.AccountID).First().ClanID;
+                        rendered += Check(joined == null,
+                            "  and the account is still in no clan, so the check did not join one");
+                    }
+                    return rendered;
+                }));
+
+            // Two of the lobby's pages, which only ever needed asking for.
+            failures += await AsAccount(AdminLevel.None, async client =>
+            {
+                var chat = await client.GetAsync(Url + "/Lobby/Chat");
+                var chatHtml = await chat.Content.ReadAsStringAsync();
+                return Check(chat.IsSuccessStatusCode && chatHtml.Contains("</html>"),
+                    "  /Lobby/Chat renders Lobby/LobbyChat.cshtml (" + (int)chat.StatusCode + ", "
+                    + chatHtml.Length + " bytes)");
+            });
+
+            failures += await AsModerator(async moderator =>
+            {
+                var history = await moderator.GetAsync(Url + "/Lobby/ChatHistory");
+                var historyHtml = await history.Content.ReadAsStringAsync();
+                return Check(history.IsSuccessStatusCode && historyHtml.Contains("</html>"),
+                    "  /Lobby/ChatHistory renders Lobby/LobbyChatHistory.cshtml ("
+                    + (int)history.StatusCode + ", " + historyHtml.Length + " bytes)");
+            });
+
+            if (ZeroKWeb.Global.LobbyApi == null)
+            {
+                Console.WriteLine("   ....  /Lobby/ChatMessages needs a lobby server and none is configured"
+                                  + " - run tools/stack.sh, which starts one");
+                return failures;
+            }
+
+            failures += await AsAccount(AdminLevel.None, async client =>
+            {
+                // A POST with a token, because the action takes one now. It used to be asked with
+                // a GET, which is the thing that was wrong with it: model.Message posts into the
+                // channel as the visitor, so a link could say anything in anyone's name. The
+                // panel itself always submitted through Ajax.BeginForm - a POST with no token -
+                // so neither end was closed and neither CSRF check could see it: one reads forms
+                // and skips Ajax.BeginForm, the other matches database calls and this is a
+                // lobby-server effect. tools/check-lobby-writes.py is that gap.
+                var inner = 0;
+                var token = await (await client.GetAsync(Url + "/Harness/Token")).Content.ReadAsStringAsync();
+
+                var refused = await client.GetAsync(Url + "/Lobby/ChatMessages?Channel=zk");
+                inner += Check(refused.StatusCode == System.Net.HttpStatusCode.MethodNotAllowed,
+                    "  /Lobby/ChatMessages is not reachable by GET (" + (int)refused.StatusCode + ")");
+
+                var messages = await client.PostAsync(Url + "/Lobby/ChatMessages",
+                    new FormUrlEncodedContent(new[]
+                    {
+                        new KeyValuePair<string, string>("Channel", "zk"),
+                        new KeyValuePair<string, string>("__RequestVerificationToken", token),
+                    }));
+                var messagesHtml = await messages.Content.ReadAsStringAsync();
+                inner += Check(messages.IsSuccessStatusCode,
+                    "  and renders against a real lobby server when posted with a token ("
+                    + (int)messages.StatusCode + ", " + messagesHtml.Length + " bytes)");
+
+                // Without the token the action must not run at all. Asserting only the success
+                // above would pass just as well with [ValidateAntiForgeryToken] absent.
+                var untokened = await client.PostAsync(Url + "/Lobby/ChatMessages",
+                    new FormUrlEncodedContent(new[]
+                        { new KeyValuePair<string, string>("Channel", "zk") }));
+                inner += Check(untokened.StatusCode == System.Net.HttpStatusCode.BadRequest,
+                    "  while a POST with no token is refused (" + (int)untokened.StatusCode + ")");
+
+                return inner;
+            });
+
+            return failures;
+        }
+
+        /// <summary>
         /// Views no request had ever rendered, and the one endpoint that renders eight of them.
         ///
         /// tools/rendered-views.sh counts which of the site's 119 views Razor actually executes
@@ -2560,6 +3739,34 @@ namespace ZeroKWeb.Host
                                          && entryHtml.Contains("Harness original text"),
                             "  /PostHistory/ViewEntry shows the text that was edited ("
                             + (int)entry.StatusCode + ")");
+
+                        // The DIFF, which is the same page the harness already requested and a
+                        // different half of it. PostHistoryController.Index only builds
+                        // ViewBag.DiffModel when the post HAS an edit, and PostHistoryIndex only
+                        // renders DisplayTemplates/Diff when that is not null - so every earlier
+                        // request for this page took the empty branch, and the two diff views had
+                        // never run. The edit seeded just above is what makes the other branch
+                        // reachable; it exists for ViewEntry and this costs one more request.
+                        //
+                        // DiffPiece renders inside Diff, so each is asserted on markup only IT
+                        // writes: the Before/After header row is Diff's, and the coloured span is
+                        // DiffPiece's ChangeType.Inserted branch.
+                        //
+                        // NOT on the edited text appearing whole, which is what the first version
+                        // of this check looked for and why it failed against working code. DiffPlex
+                        // splits a changed line into WORD-level sub-pieces, and DiffPiece renders
+                        // each in its own span - so "Harness edited text" is three spans and that
+                        // string is never in the page.
+                        var history = await client.GetAsync(Url + "/PostHistory/Index/" + postID);
+                        var historyHtml = await history.Content.ReadAsStringAsync();
+                        tooltip += Check(history.IsSuccessStatusCode
+                                         && historyHtml.Contains(">Before</th>")
+                                         && historyHtml.Contains(">After</th>"),
+                            "  /PostHistory/Index renders the diff table of that edit ("
+                            + (int)history.StatusCode + ", " + historyHtml.Length + " bytes)");
+                        tooltip += Check(historyHtml.Contains("color: lightgreen")
+                                         && historyHtml.Contains("color: hotpink"),
+                            "  with the inserted and deleted words marked, which is DiffPiece running");
                     }
                 }
                 finally
@@ -2883,8 +4090,18 @@ namespace ZeroKWeb.Host
             var failures = 0;
             using (var client = new HttpClient())
             {
+                // One request first, so the connection pool and the route are warm. The burst then
+                // measures what it is meant to - how many requests are IN FLIGHT at once - rather
+                // than how long this process takes to get twenty of them out of the door.
+                await client.GetAsync(Url + "/Harness/Slow?ms=1");
+
+                // Thirty, each sleeping three seconds, and both numbers are margin rather than
+                // taste. The limiter refuses above FIFTEEN in flight, so the burst has to get
+                // sixteen overlapping; at twenty requests of 1.5s this measured 4 refusals on a
+                // quiet machine, 1 on a busy one and 0 - a failure - on a loaded one, because
+                // dispatch time ate the overlap. Thirty of three seconds cannot.
                 var burst = new List<Task<HttpResponseMessage>>();
-                for (var i = 0; i < 20; i++) burst.Add(client.GetAsync(Url + "/Harness/Slow?ms=1500"));
+                for (var i = 0; i < 30; i++) burst.Add(client.GetAsync(Url + "/Harness/Slow?ms=3000"));
 
                 // WHILE the limiter is saturated, a static file still has to come back. This is
                 // the only assertion that pins WHERE the middleware is registered rather than
@@ -2907,12 +4124,12 @@ namespace ZeroKWeb.Host
 
                 var refused = answers.Count(x => (int)x.StatusCode == 429);
                 failures += Check(refused > 0,
-                    "  twenty requests at once from one address get some 429s (" + refused + " of 20)");
+                    "  thirty requests at once from one address get some 429s (" + refused + " of 30)");
 
                 // Not all of them: the limit is fifteen in flight, so the first fifteen are served.
                 failures += Check(answers.Count(x => x.IsSuccessStatusCode) > 0,
                     "  and the ones inside the limit are still served ("
-                    + answers.Count(x => x.IsSuccessStatusCode) + " of 20)");
+                    + answers.Count(x => x.IsSuccessStatusCode) + " of 30)");
 
                 var body = "";
                 foreach (var answer in answers)
@@ -3863,6 +5080,348 @@ namespace ZeroKWeb.Host
         }
 
         /// <summary>
+        /// A clan with a password on it, and nobody in it.
+        ///
+        /// Outside any faction/clan scope deliberately - Clan.CanJoin returns false for an
+        /// account that already belongs to one, so the harness account has to be clanless when
+        /// this runs.
+        ///
+        /// The clan takes the account's OWN faction rather than having none, and that is not
+        /// tidiness either. Clan.cs:60 refuses a join when the account has a faction and the clan
+        /// is a different one, and whether this account has a faction depends on what else has
+        /// run: nothing in the plain harness gives it one, and tools/stack.sh seeds a PlanetWars
+        /// round that does. A clan with no faction therefore passed here and failed there, which
+        /// is exactly what the two-container job is for. Reading the account first makes the
+        /// check say the same thing in both.
+        /// </summary>
+        private static async Task<int> WithPasswordedClan(Func<int, Task<int>> body)
+        {
+            int clanID;
+
+            // Generated rather than written down, and tools/check-secrets.py is why: a literal
+            // assigned to anything called Password is exactly what that check hunts for, and it
+            // caught this one. It was right to - a committed password is a committed password
+            // whether or not it guards a fixture - and the check has no way to tell the two
+            // apart. Nothing here needs a KNOWN password, only one the request below does not
+            // send, so there is no reason for a literal to exist at all.
+            // Sixteen characters, because Clan.Password is [StringLength(20)] and a whole GUID is
+            // thirty-two. The port's reproduced EF6 save-time validation said so rather than the
+            // database truncating it quietly, which is the behaviour that validation exists for.
+            var password = Guid.NewGuid().ToString("N").Substring(0, 16);
+
+            int? restoreClan;
+            int accountID;
+
+            using (var db = new ZkDataContext())
+            {
+                var account = db.Accounts.OrderBy(a => a.AccountID).First();
+                accountID = account.AccountID;
+                restoreClan = account.ClanID;
+                account.ClanID = null;
+
+                var clan = new Clan
+                {
+                    ClanName = "Harness Locked Clan",
+                    Shortcut = "HLC",
+                    Password = password,
+                    FactionID = account.FactionID,
+                };
+                db.Clans.Add(clan);
+                db.SaveChanges();
+                clanID = clan.ClanID;
+            }
+
+            try
+            {
+                return await body(clanID);
+            }
+            finally
+            {
+                using (var db = new ZkDataContext())
+                {
+                    // Anyone who did join is put back first, or the clan will not delete.
+                    foreach (var joined in db.Accounts.Where(x => x.ClanID == clanID).ToList())
+                        joined.ClanID = null;
+
+                    var account = db.Accounts.FirstOrDefault(x => x.AccountID == accountID);
+                    if (account != null && account.ClanID == null) account.ClanID = restoreClan;
+                    db.SaveChanges();
+
+                    var clan = db.Clans.FirstOrDefault(x => x.ClanID == clanID);
+                    if (clan != null) { db.Clans.Remove(clan); db.SaveChanges(); }
+                }
+            }
+        }
+
+        /// <summary>
+        /// A structure that costs upkeep energy, on a planet this faction owns.
+        ///
+        /// The planet's owner is set and then put BACK. WithGalaxy leaves its planets neutral on
+        /// purpose - that is what makes them attackable without seeding a whole game state, and it
+        /// says so - so borrowing one has to be temporary or the next check inherits a conquered
+        /// galaxy.
+        ///
+        /// UpkeepEnergy above zero is not decoration: Planet.cshtml:237 tests exactly that before
+        /// it gets as far as asking who may change the priority.
+        /// </summary>
+        private static async Task<int> WithOwnedStructure(int planetID, int factionID, Func<string, Task<int>> body)
+        {
+            const string structureName = "Harness Energy Structure";
+            int structureTypeID;
+            int? originalOwner;
+
+            using (var db = new ZkDataContext())
+            {
+                var type = new StructureType
+                {
+                    Name = structureName,
+                    UpkeepEnergy = 1,
+                };
+                db.StructureTypes.Add(type);
+                db.SaveChanges();
+                structureTypeID = type.StructureTypeID;
+
+                var planet = db.Planets.Single(x => x.PlanetID == planetID);
+                originalOwner = planet.OwnerFactionID;
+                planet.OwnerFactionID = factionID;
+
+                db.PlanetStructures.Add(new PlanetStructure
+                {
+                    PlanetID = planetID,
+                    StructureTypeID = structureTypeID,
+                    IsActive = true,
+                });
+                db.SaveChanges();
+            }
+
+            try
+            {
+                return await body(structureName);
+            }
+            finally
+            {
+                using (var db = new ZkDataContext())
+                {
+                    var structures = db.PlanetStructures
+                                       .Where(x => x.StructureTypeID == structureTypeID).ToList();
+                    if (structures.Count > 0) db.PlanetStructures.RemoveRange(structures);
+
+                    var planet = db.Planets.FirstOrDefault(x => x.PlanetID == planetID);
+                    if (planet != null) planet.OwnerFactionID = originalOwner;
+                    db.SaveChanges();
+
+                    var type = db.StructureTypes.FirstOrDefault(x => x.StructureTypeID == structureTypeID);
+                    if (type != null) { db.StructureTypes.Remove(type); db.SaveChanges(); }
+                }
+            }
+        }
+
+        /// <summary>
+        /// A FACTION role on an account, carrying whichever right the caller needs.
+        ///
+        /// Not clan-only, and that is the whole point: Account.HasFactionRight is "any AccountRole
+        /// whose RoleType is NOT clan-only and passes the test", so the clan-only role
+        /// WithRoleAndPunishment seeds cannot serve here however similar it looks.
+        ///
+        /// The right is a parameter because two checks want different ones - RightDiplomacy to
+        /// propose a treaty, RightSetEnergyPriority to change a structure's priority - and a
+        /// second near-identical helper would be two things to keep in step.
+        /// </summary>
+        private static async Task<int> WithFactionRole(int accountID, Action<RoleType> grant, Func<Task<int>> body)
+        {
+            int roleTypeID;
+            using (var db = new ZkDataContext())
+            {
+                var role = new RoleType
+                {
+                    Name = "Harness Faction Role",
+                    Description = "Seeded by the host harness",
+                    IsClanOnly = false,
+                    PollDurationDays = 1,
+                };
+                grant(role);
+                db.RoleTypes.Add(role);
+                db.SaveChanges();
+                roleTypeID = role.RoleTypeID;
+
+                db.AccountRoles.Add(new AccountRole
+                {
+                    AccountID = accountID,
+                    RoleTypeID = roleTypeID,
+                    Inauguration = DateTime.UtcNow,
+                });
+                db.SaveChanges();
+            }
+
+            try
+            {
+                return await body();
+            }
+            finally
+            {
+                using (var db = new ZkDataContext())
+                {
+                    var roles = db.AccountRoles.Where(x => x.RoleTypeID == roleTypeID).ToList();
+                    if (roles.Count > 0) { db.AccountRoles.RemoveRange(roles); db.SaveChanges(); }
+                    var role = db.RoleTypes.FirstOrDefault(x => x.RoleTypeID == roleTypeID);
+                    if (role != null) { db.RoleTypes.Remove(role); db.SaveChanges(); }
+                }
+            }
+        }
+
+        /// <summary>
+        /// A second faction, a treaty between the two, and one effect under it.
+        ///
+        /// PROPOSED rather than Accepted, because Factions/Detail.cshtml:77 calls DisplayFor only
+        /// for that state - the other states are summarised in a line of their own and never reach
+        /// the template.
+        ///
+        /// The treaty is viewed ANONYMOUSLY, which is safe and deliberate: the template ends with
+        /// tr.CanCancel(Global.Account), and CanCancel returns false for a null account rather
+        /// than dereferencing it. Nothing here needs the diplomacy right that PROPOSING one does.
+        /// </summary>
+        private static async Task<int> WithProposedTreaty(int factionID, int accountID,
+                                                          Func<int, string, Task<int>> body)
+        {
+            const string effectName = "Harness Treaty Effect";
+            int otherFactionID, effectTypeID, treatyID;
+
+            using (var db = new ZkDataContext())
+            {
+                var other = NewHarnessFaction();
+                other.Name = "Harness Other Faction";
+                other.Shortcut = "HARN2";
+                db.Factions.Add(other);
+
+                var effectType = new TreatyEffectType
+                {
+                    Name = effectName,
+                    Description = "Seeded by the host harness",
+                };
+                db.TreatyEffectTypes.Add(effectType);
+                db.SaveChanges();
+                otherFactionID = other.FactionID;
+                effectTypeID = effectType.EffectTypeID;
+
+                var treaty = new FactionTreaty
+                {
+                    ProposingFactionID = factionID,
+                    AcceptingFactionID = otherFactionID,
+                    ProposingAccountID = accountID,
+                    TreatyState = TreatyState.Proposed,
+                };
+                db.FactionTreaties.Add(treaty);
+                db.SaveChanges();
+                treatyID = treaty.FactionTreatyID;
+
+                db.TreatyEffects.Add(new TreatyEffect
+                {
+                    FactionTreatyID = treatyID,
+                    EffectTypeID = effectTypeID,
+                    GivingFactionID = factionID,
+                    ReceivingFactionID = otherFactionID,
+                });
+                db.SaveChanges();
+            }
+
+            try
+            {
+                return await body(otherFactionID, effectName);
+            }
+            finally
+            {
+                using (var db = new ZkDataContext())
+                {
+                    var effects = db.TreatyEffects.Where(x => x.FactionTreatyID == treatyID).ToList();
+                    if (effects.Count > 0) db.TreatyEffects.RemoveRange(effects);
+                    db.SaveChanges();
+
+                    var treaty = db.FactionTreaties.FirstOrDefault(x => x.FactionTreatyID == treatyID);
+                    if (treaty != null) db.FactionTreaties.Remove(treaty);
+                    var effectType = db.TreatyEffectTypes.FirstOrDefault(x => x.EffectTypeID == effectTypeID);
+                    if (effectType != null) db.TreatyEffectTypes.Remove(effectType);
+                    db.SaveChanges();
+
+                    var other = db.Factions.FirstOrDefault(x => x.FactionID == otherFactionID);
+                    if (other != null) { db.Factions.Remove(other); db.SaveChanges(); }
+                }
+            }
+        }
+
+        /// <summary>
+        /// One clan role and one EXPIRED punishment on an account, which are what
+        /// DisplayTemplates/AccountRole and DisplayTemplates/Punishment need in order to render
+        /// at all. The fixture has neither.
+        ///
+        /// Expired, and with no ban flag set, and that is not tidiness. AsAccount and AsModerator
+        /// sign in as the lowest AccountID there is - the same account this seeds against - so a
+        /// live punishment carrying BanSite would put the harness behind its own ban middleware
+        /// and every check after this one would answer 403. AdminUserDetail renders the EXPIRED
+        /// list anyway, which is the branch wanted here.
+        ///
+        /// IsClanOnly on the role for a related reason: UserRoleList skips a role that is not
+        /// clan-only while PlanetWarsMode is AllOffline, and a clan-only one renders whatever the
+        /// mode is.
+        /// </summary>
+        private static async Task<int> WithRoleAndPunishment(int accountID, int clanID, Func<string, Task<int>> body)
+        {
+            const string roleName = "Harness Clan Role";
+            int roleTypeID, punishmentID;
+
+            using (var db = new ZkDataContext())
+            {
+                var role = new RoleType
+                {
+                    Name = roleName,
+                    Description = "Seeded by the host harness",
+                    IsClanOnly = true,
+                    PollDurationDays = 1,
+                };
+                db.RoleTypes.Add(role);
+                db.SaveChanges();
+                roleTypeID = role.RoleTypeID;
+
+                db.AccountRoles.Add(new AccountRole
+                {
+                    AccountID = accountID,
+                    RoleTypeID = roleTypeID,
+                    ClanID = clanID,
+                    Inauguration = DateTime.UtcNow,
+                });
+
+                var punishment = new Punishment
+                {
+                    AccountID = accountID,
+                    Reason = "Harness expired punishment",
+                    Time = DateTime.UtcNow.AddDays(-2),
+                    BanExpires = DateTime.UtcNow.AddDays(-1),
+                };
+                db.Punishments.Add(punishment);
+                db.SaveChanges();
+                punishmentID = punishment.PunishmentID;
+            }
+
+            try
+            {
+                return await body(roleName);
+            }
+            finally
+            {
+                using (var db = new ZkDataContext())
+                {
+                    var roles = db.AccountRoles.Where(x => x.RoleTypeID == roleTypeID).ToList();
+                    if (roles.Count > 0) db.AccountRoles.RemoveRange(roles);
+                    var punishment = db.Punishments.FirstOrDefault(x => x.PunishmentID == punishmentID);
+                    if (punishment != null) db.Punishments.Remove(punishment);
+                    db.SaveChanges();
+
+                    var role = db.RoleTypes.FirstOrDefault(x => x.RoleTypeID == roleTypeID);
+                    if (role != null) { db.RoleTypes.Remove(role); db.SaveChanges(); }
+                }
+            }
+        }
+
+        /// <summary>
         /// The two views that diverged for their child actions - Users/Detail and
         /// Battles/Detail - requested as pages.
         ///
@@ -4042,6 +5601,138 @@ namespace ZeroKWeb.Host
                 var detail = await (await client.GetAsync(Url + "/Users/Detail/" + accountID)).Content.ReadAsStringAsync();
                 seeded += Check(detail.Contains("/Clans/Detail/" + clanID),
                     "/Users/Detail took the branch that renders Users/UserRoleList.cshtml");
+
+                // ...and the two display templates HANGING OFF that page, which the branch above
+                // reaches and nothing had ever given it rows for. UserRoleList loops over the
+                // account's roles and calls DisplayFor on each, and AdminUserDetail does the same
+                // for its expired punishments - so both templates needed a row to exist, not a
+                // request to be made.
+                // The Enum EDITOR template, which is the last view reachable by seeding alone and
+                // took four separate things to reach. Planetwars/Planet.cshtml:244 draws it as
+                //
+                //     @Html.EditorFor(x => priority, "Enum")
+                //
+                // inside two nested conditions: the structure's type must cost upkeep energy
+                // (UpkeepEnergy > 0), and Global.Account.CanSetPriority(structure) must hold -
+                // which needs the account to be in a faction, the PLANET to be owned by that same
+                // faction, and a faction role carrying RightSetEnergyPriority (Account.cs:372).
+                //
+                // So: a structure type that costs energy, a structure of it on the planet, the
+                // planet made this faction's, and the right. Miss any one and the page still
+                // renders perfectly well down the else branch, which writes the priority as plain
+                // text - which is why nothing had ever noticed the editor was unreached.
+                //
+                // ONLY with a lobby server, and finding out why is the result here. Planet.cshtml
+                // line 44 reads
+                //
+                //     Global.IsAccountAuthorized && db.CurrentAccount().CanPlayerPlanetWars()
+                //         && Global.LobbyApi.PlanetWarsPhase == PwPhase.AttackCollect && ...
+                //
+                // and dereferences Global.LobbyApi with no guard. C# short-circuits, so the third
+                // term is reached only by a signed-in account that CAN play PlanetWars - which
+                // nothing had ever been, because being one takes a faction and an owned planet.
+                // Seeding that state for the first time turned the page into a 500.
+                //
+                // Both copies of the view are identical there - tools/diverged-views.txt records
+                // one difference in this file and it is the child-action line - so this is not a
+                // port defect in the view. What differs is that MVC 5 can never HAVE a null
+                // LobbyApi: StartApplication always sets one, in-process or remote. The port's
+                // GlobalCompat returns null when LobbyApiUrl is unset, which is a state the old
+                // stack does not have. Same shape as /Battles/Logs: an optional dependency that
+                // was never optional before.
+                //
+                // So it is recorded, not asserted, and the editor is rendered where a lobby
+                // server exists - which is also the only place a real player would be.
+                if (ZeroKWeb.Global.LobbyApi == null)
+                {
+                    Console.WriteLine("   note  /Planetwars/Planet answers 500 for a signed-in player who can"
+                                      + " play PlanetWars and no lobby server is configured - the view"
+                                      + " dereferences Global.LobbyApi unguarded, on both stacks, and only"
+                                      + " this port can have a null one");
+                }
+                else
+                {
+                    seeded += await WithGalaxy(async (galaxyID, planetID, otherPlanetID) =>
+                        await WithOwnedStructure(planetID, factionID, async structureName =>
+                        await WithFactionRole(accountID, role => role.RightSetEnergyPriority = true, async () =>
+                        await AsAccount(AdminLevel.None, async owner =>
+                        {
+                            var planet = await (await owner.GetAsync(Url + "/Planetwars/Planet/" + planetID))
+                                               .Content.ReadAsStringAsync();
+
+                            // On the FORM the editor sits in rather than on the word "priority",
+                            // which the else branch writes too. This is the branch, not the topic.
+                            return Check(planet.Contains("SetEnergyPriority"),
+                                "  an owned structure's energy priority is an editor against a real"
+                                + " lobby server, which renders Shared/EditorTemplates/Enum.cshtml");
+                        }))));
+                }
+
+                // The treaty pair, which needs a SECOND faction and so could not come from the
+                // one this scope seeds. /Factions/Detail renders DisplayTemplates/FactionTreaty
+                // for a treaty in the Proposed state, and that template renders
+                // DisplayTemplates/TreatyEffect for each of its effects - so the two stand or
+                // fall together, like Diff and DiffPiece.
+                seeded += await WithProposedTreaty(factionID, accountID, async (otherFactionID, effectName) =>
+                {
+                    var page = await (await client.GetAsync(Url + "/Factions/Detail/" + factionID))
+                                     .Content.ReadAsStringAsync();
+                    var treaty = Check(page.Contains("DRAFT PROPOSAL"),
+                        "  a proposed treaty renders DisplayTemplates/FactionTreaty");
+                    treaty += Check(page.Contains(effectName),
+                        "  and its effect renders DisplayTemplates/TreatyEffect");
+
+                    // The third view of the set, and the only one of the three with a RIGHT in
+                    // front of it. FactionsController.NewTreaty refuses anyone whose account does
+                    // not pass HasFactionRight(x => x.RightDiplomacy), which is
+                    // "any AccountRole whose RoleType is not clan-only and satisfies the test"
+                    // (Account.cs:502) - so viewing a treaty needs nothing and PROPOSING one needs
+                    // a seeded faction role. That is why this view outlived the other two.
+                    // Inside WithGalaxy as well, and that is the OTHER reason this view never
+                    // rendered. FactionTreatyDefinition.cshtml:50 builds its planet dropdown from
+                    //
+                    //     new ZkDataContext().Galaxies.First(x => x.IsDefault).Planets
+                    //
+                    // and First throws "Sequence contains no elements" with no default galaxy -
+                    // on both stacks. So the page needs a PlanetWars round to exist before it can
+                    // be drawn at all, which is not obvious from the action and cost a 500 to
+                    // find. WithGalaxy borrows a seeded round when one is there and seeds its own
+                    // otherwise, so nesting it here is safe.
+                    return treaty + await WithGalaxy(async (galaxyID, planetID, otherPlanetID) =>
+                        await WithFactionRole(accountID, role => role.RightDiplomacy = true, async () =>
+                        await AsAccount(AdminLevel.None, async diplomat =>
+                        {
+                            var form = await diplomat.GetAsync(
+                                Url + "/Factions/NewTreaty?acceptingFactionID=" + otherFactionID);
+                            var formHtml = await form.Content.ReadAsStringAsync();
+
+                            // Asserted on the form's own fields rather than on a status, because
+                            // NewTreaty answers 200 with Content("Not a diplomat!") when the right
+                            // is missing - which is the exact failure this seeding exists to avoid
+                            // and would otherwise pass a status check.
+                            return Check(form.IsSuccessStatusCode
+                                         && formHtml.Contains("Proposing diplomat")
+                                         && formHtml.Contains("acceptingFactionID"),
+                                "  and with the diplomacy right, Factions/FactionTreatyDefinition renders ("
+                                + (int)form.StatusCode + ", " + formHtml.Length + " bytes)");
+                        })));
+                });
+
+                seeded += await WithRoleAndPunishment(accountID, clanID, async roleName =>
+                {
+                    var withRole = await (await client.GetAsync(Url + "/Users/Detail/" + accountID))
+                                         .Content.ReadAsStringAsync();
+                    var roles = Check(withRole.Contains(roleName),
+                        "  and with a role on it, UserRoleList renders DisplayTemplates/AccountRole");
+
+                    return roles + await AsModerator(async moderator =>
+                    {
+                        var admin = await (await moderator.GetAsync(Url + "/Users/AdminUserDetail/" + accountID))
+                                          .Content.ReadAsStringAsync();
+                        return Check(admin.Contains("Harness expired punishment"),
+                            "  and an expired ban renders DisplayTemplates/Punishment");
+                    });
+                });
 
                 return seeded;
             });

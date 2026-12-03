@@ -78,6 +78,8 @@ namespace ZeroKWeb.Controllers
         }
 
         [Auth]
+        [HttpPost]
+        [ValidateAntiForgeryToken]
         public ActionResult LeaveFaction() {
             PerformLeaveFaction(Global.AccountID);
             return RedirectToAction("Index", "Factions");
