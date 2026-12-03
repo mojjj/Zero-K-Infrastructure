@@ -148,14 +148,87 @@ namespace ZeroKWeb.Host
             Ratings.RatingSystems.CreateRatingSystems();
             Ratings.MapRatings.Init();
 
+            // The site's own error log. Global.StartApplication does exactly this line, and it is
+            // the only thing anywhere that writes LogEntries - the table Admin/TraceLogs reads.
+            // Without it the port's Trace.TraceError calls went nowhere and that page was
+            // permanently empty, which no check noticed because the page renders either way.
+            //
+            // The constructor also drops entries older than 14 days, which is the retention the
+            // live site has always had and is left exactly as it was.
+            //
+            // NOT installed when the lobby server's own standalone process traces: that one adds a
+            // ConsoleTraceListener instead, so in the split architecture its traces go to
+            // `docker logs` rather than to this table. Before Phase 1 it ran in this process and
+            // was caught by this listener. See HOSTING.md - restoring that is one line and a
+            // decision about write volume, not a port question.
+            System.Diagnostics.Trace.Listeners.Add(new ZkLobbyServer.ZkServerTraceListener());
+
+            // HarnessController is in this project, so whatever this project is deployed as serves
+            // it. That is fine while this is only a test host and is not fine for a minute longer
+            // than that: /Harness/Whoami names the signed-in account and its admin level,
+            // /Harness/Throw makes the site answer 500 on demand, /Harness/Upload takes a file,
+            // /Harness/Token hands out an anti-forgery token and /Harness/Slow sleeps for as long
+            // as it is asked to. None of them is reachable by accident, and all of them are
+            // reachable by anyone who guesses the path.
+            //
+            // So they are OFF when this is serving, and on only for the two things that need them:
+            // this process running its own checks, and the site container in tools/stack.sh, which
+            // the lobby probe asks /Harness/Whoami to prove single sign-on worked.
+            //
+            // 404 rather than 403, because 403 tells you the endpoint is there.
+            var harnessEndpoints = !serving
+                                   || Environment.GetEnvironmentVariable("ZK_HARNESS_ENDPOINTS") == "1";
+            if (!harnessEndpoints)
+                app.Use(async (context, next) =>
+                {
+                    if (context.Request.Path.StartsWithSegments("/Harness"))
+                    {
+                        context.Response.StatusCode = StatusCodes.Status404NotFound;
+                        return;
+                    }
+                    await next();
+                });
+
             // Order matters and is not interchangeable: UseAuthentication populates
             // HttpContext.User from the cookie, UseZkAccount turns that name into an Account and
             // publishes it where Global reads it, and UseAuthorization runs [Auth] against the
             // result. Putting UseZkAccount first leaves every [Auth] page redirecting a signed-in
             // visitor, which looks exactly like a broken cookie.
             app.UseAuthentication();
+
+            // Global.asax does this at the top of PostAuthenticateRequest, so it sits here, in the
+            // same place in the pipeline:
+            //
+            //     if (DateTime.UtcNow.Subtract(lastPollCheck).TotalMinutes > 60)
+            //     {
+            //         PollController.AutoClosePolls(); // this is silly here, should be a
+            //         lastPollCheck = DateTime.UtcNow; // seaprate timer/thread
+            //     }
+            //
+            // Without it a headline poll with an expiry NEVER closes on this host. That is not
+            // cosmetic: AutoClosePolls is what counts the votes on a PlanetWars role election,
+            // grants or removes the role, writes the event and PMs the winner, and then deletes
+            // the poll. An election that has ended simply stays open, forever, and the vote has
+            // no effect.
+            //
+            // The author's own comment says this belongs on a timer, and it does. It is ported as
+            // the thing it is rather than the thing it should be, because a hosted service would
+            // also run it on a site with no traffic, which is a behaviour change and somebody
+            // else's call to make.
+            app.Use(async (context, next) =>
+            {
+                PollAutoClose.TickIfDue();
+                await next();
+            });
+
             app.UseZkAccount();
             app.UseAuthorization();
+
+            // Global.asax's OnPostAcquireRequestState, which fires just after the one above. It
+            // carries ?weblobby= for the rest of the browsing session, and _SiteLayout reads it to
+            // decide whether to draw the site menu at all - the web lobby embeds this site, and
+            // the menu is chrome it does not want.
+            app.UseWebLobbyFlag();
 
             // Home/Index as the default, like the MVC 5 route table - not Forum. With Forum as the
             // default, Html.ActionLink("Forum index", "Index") renders as "/" because routing elides
@@ -167,9 +240,13 @@ namespace ZeroKWeb.Host
             // Trace.TraceError - and Global.StartApplication has put a ZkServerTraceListener on
             // Trace.Listeners, so it lands in the log the Admin/TraceLogs page reads. ASP.NET Core
             // logs through ILogger instead, so on the port those exceptions went to Kestrel's
-            // console and nowhere the site can see. This host does not call StartApplication - it
-            // deliberately starts no lobby server - but the Trace call is the half that belongs to
-            // serving a request rather than to booting the application.
+            // console and nowhere the site can see.
+            //
+            // That comment used to end here, saying the Trace call was the half that belongs to
+            // serving a request - which was true and was also only half the job. The LISTENER was
+            // never installed, so every one of these traces went nowhere: LogEntries stayed empty
+            // and Admin/TraceLogs was a working page with nothing to show. It is installed below,
+            // before any of this can fire.
             //
             // The "does not implement IController" filter is copied verbatim: on 4.8 that message
             // is what a request for a missing controller produces, and it was noise worth dropping.
@@ -191,7 +268,73 @@ namespace ZeroKWeb.Host
                 }
             });
 
+            // The seven routes Global.asax.RegisterRoutes declares BEFORE the default one, and
+            // that order is the whole point: each of these would otherwise be swallowed by
+            // {controller}/{action}/{id}, which binds a third segment to `id` and nothing else.
+            //
+            // Every one of them was a 404 or a 500 on this host until now, measured:
+            //
+            //     /Wiki/Commander                404   action "Commander" does not exist
+            //     /p/zero-k/wiki/Commander       404   three literal segments match nothing
+            //     /Missions/File/5011            500   binds id, the action takes name, Single() throws
+            //     /Missions/Img/5011             404
+            //     /Replays/test.sdfz             404   action "test.sdfz" does not exist
+            //     /Static/UnitGuide              404
+            //
+            // These are not obscure: /Replays/{name} is how a replay is downloaded and
+            // /Missions/File/{name} is how a mission is. The harness reached the Static page as
+            // /Static?name=UnitGuide and the mission file as /Missions/File?name=5011 - both work,
+            // because the actions take those parameters by name, and both quietly worked AROUND
+            // the missing route rather than finding it.
+            //
+            // UrlParameter.Optional becomes {node?}. The literal "p/zero-k/wiki" route is a legacy
+            // path and is kept because it is in Global.asax; removing it is a separate decision.
+            app.MapControllerRoute("WikiPage", "Wiki/{node?}", new { controller = "Wiki", action = "Index" });
+            app.MapControllerRoute("WikiPage2", "p/zero-k/wiki/{node?}", new { controller = "Wiki", action = "Index" });
+            // Dead on BOTH stacks and kept anyway: there is no Img action on MissionsController,
+            // so this route resolves to nothing and 404s wherever it is registered. Reproduced
+            // because the port's list is meant to be Global.asax's list, which is a property
+            // somebody can check; deleting it here would make the two differ for a reason that
+            // then has to be remembered.
+            app.MapControllerRoute("MissionImage", "Missions/Img/{name?}", new { controller = "Missions", action = "Img" });
+            app.MapControllerRoute("MissionFile", "Missions/File/{name?}", new { controller = "Missions", action = "File" });
+            app.MapControllerRoute("ReplayFile", "Replays/{name?}", new { controller = "Replays", action = "Download" });
+            app.MapControllerRoute("StaticFile", "Static/{name?}", new { controller = "Static", action = "Index" });
+            app.MapControllerRoute("RedeemCode", "Contributions/Redeem/{code?}",
+                new { controller = "Contributions", action = "Redeem" });
+
             app.MapControllerRoute("default", "{controller=Home}/{action=Index}/{id?}");
+
+            // The OTHER route table, and NOTHING is registered for it here on purpose.
+            //
+            // Application_Start calls GlobalConfiguration.Configure(WebApiConfig.Register), which
+            // on .NET Framework builds a second, independent pipeline: Web API's own routes, its
+            // own controller base, its own table. Auditing RegisterRoutes found seven missing MVC
+            // routes and said nothing about this one, because it is a different table in a
+            // different file - and the port served no /api surface at all. The site serves
+            //
+            //     POST /api/whr/battles
+            //
+            // through WhrController, and nothing in this repository calls it, so the consumer is
+            // outside the repo and would have found out at cutover.
+            //
+            // What fixes it is LINKING that controller (port-sources.props) with an ApiController
+            // base to compile against - see ZeroKWeb.Core/Mvc5Compat/ApiControllerCompat.cs. No
+            // routing call is needed: MapControllerRoute above already builds the controller
+            // endpoint data source, and that includes attribute-routed actions, so
+            // [Route("api/whr/battles")] is live the moment the class exists.
+            //
+            // An app.MapControllers() was written here first, on the assumption that attribute
+            // routing needed turning on. Removing it changed nothing - the endpoint still
+            // answered 200 - while unlinking the controller took it to 404. So the line was
+            // deleted rather than kept for looks.
+            //
+            // WebApiConfig's other line, the api/{controller}/{id} convention route, is
+            // deliberately NOT reproduced. On .NET Framework it can only ever match an
+            // ApiController, because the Web API table is a separate table. ASP.NET Core has one
+            // controller model, so the same template here would put EVERY controller on the site
+            // under /api/ - /api/Home/Index would reach HomeController, which the live site does
+            // not do. Reproducing the line would reproduce the text and not the behaviour.
 
             // content/ is the fifth, and it is the one a GAME CLIENT follows rather than a
             // browser. ResourceLinkProvider hands out {BaseSiteUrl}/content/{maps|games}/{file}
@@ -238,7 +381,6 @@ namespace ZeroKWeb.Host
                 });
             }
 
-
             if (serving)
             {
                 // Static content, and ONLY these three directories. WebRootPath above is the site
@@ -284,10 +426,24 @@ namespace ZeroKWeb.Host
                 // The directory is not in the repository - AutoRegistrator writes it on a
                 // deployment - and the loop below skips what is not there, so this costs a
                 // checkout nothing.
+                // LAST, after every UseStaticFiles - see the note at the other call below.
+                app.UseDosProtection();
+
                 Console.WriteLine("serving on " + urls + " - try /Home/NotLoggedIn, /Tourney, /Harness/ForumPath/3");
                 await app.RunAsync();
                 return 0;
             }
+
+            // The rate limiter goes in LAST, after every UseStaticFiles, and that position IS the
+            // static-file exemption: Global.asax spells it `HttpContext.Handler == null`, which is
+            // how a file IIS serves without a managed handler presents there, and here a static
+            // file is simply answered before this is reached.
+            //
+            // It has to be said twice because the serving branch above ends in RunAsync and never
+            // comes back. Registering it once, higher up, would have put it in FRONT of the three
+            // directories only the serving branch maps - img, css and Resources - and rate-limited
+            // them. Fifteen parallel requests is one ordinary page's worth of images.
+            app.UseDosProtection();
 
             await app.StartAsync();
             try
@@ -717,6 +873,12 @@ namespace ZeroKWeb.Host
                 failures += await CheckGameModeAndInfolog();
                 failures += await CheckContentArchivesAreServed();
                 failures += await CheckUploadSizeLimit();
+                failures += await CheckGlobalAsaxRoutes();
+                failures += await CheckPollAutoClose();
+                failures += await CheckRateLimit();
+                failures += await CheckWebLobbyFlag();
+                failures += await CheckWebApi();
+                failures += await CheckTooltipsAndUnvisitedPages();
                 failures += await CheckPlanetWarsMatchMaker();
 
                 Console.WriteLine();
@@ -2096,7 +2258,7 @@ namespace ZeroKWeb.Host
                 var failures = 0;
                 foreach (var path in new[]
                          {
-                             "/My/Commanders", "/My/UnlockList", "/Clans/Create", "/Wiki", "/MapBans",
+                             "/My/Commanders", "/My/UnlockList", "/Wiki", "/MapBans",
                              // Needs a thread to post into, which is what WithForumThread is for.
                              "/Forum/NewPost?threadID=" + threadID,
                              // And the thread itself. A thread is only reachable with a forum
@@ -2115,6 +2277,23 @@ namespace ZeroKWeb.Host
                     failures += Check(!html.Contains("@Html.") && !html.Contains("@Model"),
                         "  and no unprocessed Razor survived in it");
                 }
+
+                // /Clans/Create is NOT always a page, and it was in the loop above until a
+                // database with a clan in it proved that. AsAccount signs in as the lowest
+                // AccountID there is, so whether that account is in a clan is a property of the
+                // rows, not of the port: with no clan it renders the form, with a clan it has no
+                // right to it answers Content("You already have clan and you dont have rights to
+                // it") - 51 bytes, no </html>, and a failure line that sends you looking for a
+                // port defect. Both are correct, so this asserts that it is one of them.
+                var clanCreate = await client.GetAsync(Url + "/Clans/Create");
+                var clanHtml = await clanCreate.Content.ReadAsStringAsync();
+                var refused = clanHtml.StartsWith("You already have clan");
+                failures += Check(clanCreate.IsSuccessStatusCode
+                                  && (clanHtml.Contains("</html>") || refused),
+                    "  /Clans/Create answers for this account (" + (int)clanCreate.StatusCode + ", "
+                    + (refused ? "already in a clan" : clanHtml.Length + " bytes of page") + ")");
+                failures += Check(!clanHtml.Contains("@Html.") && !clanHtml.Contains("@Model"),
+                    "  and no unprocessed Razor survived in it");
 
                 // The seeded post reaches the page rather than only its chrome - the same
                 // distinction WithFactionAndClan draws, and the one an "is it 200" check misses.
@@ -2212,6 +2391,671 @@ namespace ZeroKWeb.Host
                     }
                 }
             });
+        }
+
+        /// <summary>
+        /// The routes Global.asax declares before the default one, which this host did not have.
+        ///
+        /// Each of them is a URL whose third segment is NOT an id: Wiki/{node}, Static/{name},
+        /// Replays/{name}, Missions/File/{name}. The default route binds a third segment to `id`
+        /// and nothing else, so without these every one of them was a 404 - or a 500, where the
+        /// action took a differently-named parameter and then used it.
+        ///
+        /// The replay and mission ones are asserted where their files are seeded, in
+        /// CheckReplayDownload and CheckMissionDownloads. This covers the rest.
+        ///
+        /// Worth saying plainly, because it is how this was missed for so long: two checks here
+        /// already reached these actions through ?name=, which works and proves nothing about the
+        /// route. Writing the query-string form is the natural thing to do when the pretty URL
+        /// 404s, and it quietly turns a broken route into a passing check.
+        /// </summary>
+        private static async Task<int> CheckGlobalAsaxRoutes()
+        {
+            Console.WriteLine();
+            Console.WriteLine("the routes Global.asax declares:");
+
+            var failures = 0;
+            using (var client = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }))
+            {
+                var guide = await client.GetAsync(Url + "/Static/UnitGuide");
+                var guideHtml = await guide.Content.ReadAsStringAsync();
+                failures += Check(guide.IsSuccessStatusCode && guideHtml.Contains("</html>"),
+                    "  Static/{name} serves the page (" + (int)guide.StatusCode + ", "
+                    + guideHtml.Length + " bytes)");
+
+                // A node that does not exist redirects you to create it, which is the Wiki
+                // controller working rather than failing - the point here is that the request
+                // reached the controller at all instead of looking for an action called
+                // "Commander".
+                foreach (var path in new[] { "/Wiki/Commander", "/p/zero-k/wiki/Commander" })
+                {
+                    var wiki = await client.GetAsync(Url + path);
+                    failures += Check((int)wiki.StatusCode != 404,
+                        "  " + path + " reaches the Wiki controller (" + (int)wiki.StatusCode + ")");
+                }
+            }
+
+            // Contributions/Redeem/{code} is the one route whose presence a status code cannot
+            // show, and the one that would otherwise go unchecked. BOTH route tables send
+            // /Contributions/Redeem/ZZZ to the same action; the difference is what binds. The
+            // default route calls the third segment `id`, so without the RedeemCode route `code`
+            // stays null and the action answers "Code is empty" - a 200, from the right action,
+            // with the route missing. With it, `code` is "ZZZ" and the answer names the lookup.
+            // The body is the evidence here, not the status.
+            //
+            // The code is deliberately not in the database: Redeem assigns the contribution to
+            // whoever asks, and the harness is not going to redeem a real one.
+            failures += await AsAccount(AdminLevel.None, async client =>
+            {
+                var redeem = await client.GetAsync(Url + "/Contributions/Redeem/HARNESS-NO-SUCH-CODE");
+                var body = (await redeem.Content.ReadAsStringAsync()).Trim();
+                return Check(body == "No contribution with that code found",
+                    "  Contributions/Redeem/{code} binds the code (\"" + body + "\")");
+            });
+
+            return failures;
+        }
+
+        /// <summary>
+        /// Views no request had ever rendered, and the one endpoint that renders eight of them.
+        ///
+        /// tools/rendered-views.sh counts which of the site's 119 views Razor actually executes
+        /// while the harness runs. It stood at 88, and the 31 it did not name are not obscure -
+        /// they are every tooltip the site pops up, the forum search page, and the thank-you page
+        /// a donor lands on. A view nobody renders is a view whose Html helpers nobody runs, and
+        /// those helpers are where this port has been at its most dangerous: two XSS fixes once
+        /// failed to cross to the ported copies and nothing noticed.
+        ///
+        /// /Home/GetTooltip is the lever. One action, one `key` of the form `kind$id`, and a
+        /// switch that returns a different PartialView for each kind - so eight of the thirty-one
+        /// are reachable from a single endpoint, if the rows exist to point it at. Most did not:
+        /// the fixture has no Unlocks, no Planets, no StructureTypes and no FactionTreaties, which
+        /// is WHY those views never rendered rather than an accident of what the checks asked for.
+        ///
+        /// Every row seeded here is removed again. The galaxy is the exception and is borrowed
+        /// rather than seeded, for the reason WithGalaxy gives.
+        /// </summary>
+        private static async Task<int> CheckTooltipsAndUnvisitedPages()
+        {
+            Console.WriteLine();
+            Console.WriteLine("views no request had rendered:");
+
+            var failures = 0;
+            using (var client = new HttpClient())
+            {
+                // Two whole pages first, because neither needs a row of any kind - which makes
+                // "nothing asked for them" the only reason they had never run.
+                foreach (var path in new[] { "/Contributions/ThankYou", "/Forum/Search" })
+                {
+                    var response = await client.GetAsync(Url + path);
+                    var html = await response.Content.ReadAsStringAsync();
+                    failures += Check(response.IsSuccessStatusCode && html.Contains("</html>"),
+                        "  " + path + " is a whole page (" + (int)response.StatusCode + ", "
+                        + html.Length + " bytes)");
+                    failures += Check(!html.Contains("@Html.") && !html.Contains("@Model"),
+                        "  and no unprocessed Razor survived in it");
+                }
+            }
+
+            using (var client = new HttpClient())
+            {
+                // SubmitSearch, which renders SearchResults - and which is the only thing in the
+                // site that runs ForumPostIndexer.FilterPosts over a real request. The indexer is
+                // built eagerly by GlobalCompat and had never been asked a question.
+                var search = await client.GetAsync(Url + "/Forum/SubmitSearch?keywords=harness");
+                var searchHtml = await search.Content.ReadAsStringAsync();
+                failures += Check(search.IsSuccessStatusCode && searchHtml.Contains("</html>"),
+                    "  /Forum/SubmitSearch is a whole page (" + (int)search.StatusCode + ", "
+                    + searchHtml.Length + " bytes)");
+
+                // A user's poll votes. Account 1 is the one AsAccount signs in as, so it exists.
+                var votes = await client.GetAsync(Url + "/Poll/UserVotes/1");
+                var votesHtml = await votes.Content.ReadAsStringAsync();
+                failures += Check(votes.IsSuccessStatusCode && votesHtml.Contains("</html>"),
+                    "  /Poll/UserVotes is a whole page (" + (int)votes.StatusCode + ", "
+                    + votesHtml.Length + " bytes)");
+            }
+
+            // A tooltip is a PartialView: no layout, no </html>, and an empty body is exactly what
+            // a silently broken one looks like. So each is asserted on something only its OWN view
+            // could have written.
+            failures += await WithForumThread(async (threadID, postID) =>
+            {
+                var tooltip = await Tooltip("forumVotes$" + postID, "Forum/ForumVotesForPost", "<");
+
+                using (var client = new HttpClient())
+                {
+                    var prompt = await client.GetAsync(Url + "/Forum/DeletePostPrompt?postID=" + postID);
+                    var promptHtml = await prompt.Content.ReadAsStringAsync();
+                    tooltip += Check(prompt.IsSuccessStatusCode && promptHtml.Contains("</html>"),
+                        "  /Forum/DeletePostPrompt is a whole page (" + (int)prompt.StatusCode + ", "
+                        + promptHtml.Length + " bytes)");
+                }
+
+                // The history of an edit, which needs an edit. PostHistory/Index was already
+                // checked and renders the LIST; this is the entry behind a row of it.
+                int editID;
+                using (var db = new ZkDataContext())
+                {
+                    var edit = new ForumPostEdit
+                    {
+                        ForumPostID = postID,
+                        EditorAccountID = db.Accounts.OrderBy(a => a.AccountID).First().AccountID,
+                        OriginalText = "Harness original text",
+                        NewText = "Harness edited text",
+                        EditTime = DateTime.UtcNow,
+                    };
+                    db.ForumPostEdits.Add(edit);
+                    db.SaveChanges();
+                    editID = edit.ForumPostEditID;
+                }
+
+                try
+                {
+                    using (var client = new HttpClient())
+                    {
+                        var entry = await client.GetAsync(Url + "/PostHistory/ViewEntry/" + editID);
+                        var entryHtml = await entry.Content.ReadAsStringAsync();
+                        tooltip += Check(entry.IsSuccessStatusCode
+                                         && entryHtml.Contains("Harness original text"),
+                            "  /PostHistory/ViewEntry shows the text that was edited ("
+                            + (int)entry.StatusCode + ")");
+                    }
+                }
+                finally
+                {
+                    using (var db = new ZkDataContext())
+                    {
+                        var edit = db.ForumPostEdits.FirstOrDefault(x => x.ForumPostEditID == editID);
+                        if (edit != null) { db.ForumPostEdits.Remove(edit); db.SaveChanges(); }
+                    }
+                }
+
+                return tooltip;
+            });
+
+            failures += await WithPoll(async pollID =>
+            {
+                int optionID;
+                using (var db = new ZkDataContext())
+                    optionID = db.PollOptions.Where(x => x.PollID == pollID)
+                                 .OrderBy(x => x.OptionID).First().OptionID;
+                return await Tooltip("polloption$" + optionID, "Poll/PollVoteList", "<span");
+            });
+
+            failures += await WithUnlock(async (unlockID, unlockName) =>
+                await Tooltip("unlock$" + unlockID, "Home/UnlockTooltip", unlockName));
+
+            failures += await WithStructureType(async (structureTypeID, structureName) =>
+                await Tooltip("structuretype$" + structureTypeID,
+                              "Shared/DisplayTemplates/StructureType", structureName));
+
+            failures += await WithGalaxy(async (galaxyID, planetID, otherPlanetID) =>
+            {
+                var planet = await Tooltip("planet$" + planetID, "Home/PlanetTooltip", "Harness Planet");
+                // The influence list over a planet with no factions on it. An empty table is the
+                // view running, which is the question here - not whether it has anything to show.
+                var influence = await Tooltip("planetInfluence$" + planetID,
+                                              "Shared/InfluenceListShort", "<table");
+                return planet + influence;
+            });
+
+            return failures;
+        }
+
+        /// <summary>One tooltip, asserted on something only its own view writes.</summary>
+        private static async Task<int> Tooltip(string key, string view, string marks)
+        {
+            using (var client = new HttpClient())
+            {
+                var response = await client.GetAsync(Url + "/Home/GetTooltip?key=" + Uri.EscapeDataString(key));
+                var html = await response.Content.ReadAsStringAsync();
+
+                var failures = Check(response.IsSuccessStatusCode && html.Contains(marks),
+                    "  " + view + " renders as a tooltip (" + (int)response.StatusCode + ", "
+                    + html.Length + " bytes)");
+                failures += Check(!html.Contains("@Html.") && !html.Contains("@Model"),
+                    "  and no unprocessed Razor survived in it");
+                return failures;
+            }
+        }
+
+        /// <summary>
+        /// One Unlock, which the fixture has none of. Code and Name are the NOT NULL columns;
+        /// everything else is left at its default on purpose, because a tooltip that only renders
+        /// for a fully populated row is a tooltip that breaks on a real one.
+        /// </summary>
+        private static async Task<int> WithUnlock(Func<int, string, Task<int>> body)
+        {
+            const string name = "Harness Unlock";
+            int unlockID;
+            using (var db = new ZkDataContext())
+            {
+                var unlock = new Unlock { Code = "harness_unlock", Name = name, NeededLevel = 1 };
+                db.Unlocks.Add(unlock);
+                db.SaveChanges();
+                unlockID = unlock.UnlockID;
+            }
+
+            try
+            {
+                return await body(unlockID, name);
+            }
+            finally
+            {
+                using (var db = new ZkDataContext())
+                {
+                    var unlock = db.Unlocks.FirstOrDefault(x => x.UnlockID == unlockID);
+                    if (unlock != null) { db.Unlocks.Remove(unlock); db.SaveChanges(); }
+                }
+            }
+        }
+
+        /// <summary>
+        /// One PlanetWars structure type, which the fixture also has none of. Name is the only
+        /// NOT NULL column besides the key; every nullable one is left null on purpose, because a
+        /// display template that only survives a fully populated row is one that breaks on a real
+        /// one.
+        /// </summary>
+        private static async Task<int> WithStructureType(Func<int, string, Task<int>> body)
+        {
+            const string name = "Harness Structure";
+            int structureTypeID;
+            using (var db = new ZkDataContext())
+            {
+                var structure = new StructureType { Name = name };
+                db.StructureTypes.Add(structure);
+                db.SaveChanges();
+                structureTypeID = structure.StructureTypeID;
+            }
+
+            try
+            {
+                return await body(structureTypeID, name);
+            }
+            finally
+            {
+                using (var db = new ZkDataContext())
+                {
+                    var structure = db.StructureTypes.FirstOrDefault(x => x.StructureTypeID == structureTypeID);
+                    if (structure != null) { db.StructureTypes.Remove(structure); db.SaveChanges(); }
+                }
+            }
+        }
+
+        /// <summary>
+        /// The site's Web API, which the port did not have at all.
+        ///
+        /// Application_Start configures a SECOND pipeline - GlobalConfiguration.Configure(
+        /// WebApiConfig.Register) - with its own routes and its own controllers. Auditing
+        /// RegisterRoutes found seven missing MVC routes and said nothing about this one, because
+        /// it is a different table in a different file.
+        ///
+        /// POST /api/whr/battles is the whole of that surface: WhrController returns each battle's
+        /// players with their WHR internal ratings. **Nothing in this repository calls it**, which
+        /// is why no check here would ever have missed it - the consumer is outside the repo, and
+        /// would have found out at cutover.
+        ///
+        /// The ratings come back null with no lobby server, and that is correct rather than a
+        /// gap: they are read from the running rating system through Global.LobbyApi. What is
+        /// asserted then is the shape and the data that comes from the DATABASE - the battle id,
+        /// and a player roster that matches the fixture's own rows - because an endpoint that
+        /// answered `[]` with a 200 would pass anything weaker, which is the mistake the
+        /// autocomplete endpoints made before they were checked properly.
+        ///
+        /// **With a lobby server attached it answers 500 against this fixture, and that is
+        /// recorded rather than asserted.** Measured in tools/stack.sh, where the site's exception
+        /// is
+        ///
+        ///     ZkLobbyServer.Api.LobbyApiException: lobby API GetInternalRating failed (500)
+        ///
+        /// so the failure is on the lobby server's side of the call. It is not a port defect: the
+        /// site code is identical on both stacks and MVC 5 calls the same method in-process, so
+        /// MVC 5 would surface the same throw. What it is NOT is diagnosed here - the lobby
+        /// server's own exception was not captured, and the lead is only read rather than
+        /// measured: WholeHistoryRating.GetInternalRating indexes players[accountID] with none of
+        /// the ContainsKey guard that every neighbouring method in that file has, which would
+        /// throw for an account the rating pass produced no Player for.
+        ///
+        /// So the assertion that holds in BOTH environments is the one this change is actually
+        /// about: the request reaches the controller instead of answering 404, which is what it
+        /// did before /api existed at all.
+        /// </summary>
+        private static async Task<int> CheckWebApi()
+        {
+            Console.WriteLine();
+            Console.WriteLine("the Web API route table, which is a second route table:");
+
+            int battleID, players;
+            using (var db = new ZkDataContext())
+            {
+                // A battle the fixture really has, with players on it - picked rather than
+                // assumed, so this says nothing about a battle that does not exist.
+                var battle = db.SpringBattles
+                               .Where(x => x.SpringBattlePlayers.Any(p => !p.IsSpectator))
+                               .OrderBy(x => x.SpringBattleID).FirstOrDefault();
+                if (battle == null)
+                {
+                    Console.WriteLine("   ....  the fixture has no battle with players, so this cannot run");
+                    return 0;
+                }
+                battleID = battle.SpringBattleID;
+                players = battle.SpringBattlePlayers.Count(p => !p.IsSpectator);
+            }
+
+            var failures = 0;
+            using (var client = new HttpClient())
+            {
+                var body = new StringContent("{\"battleIds\":[" + battleID + "]}",
+                                             System.Text.Encoding.UTF8, "application/json");
+                var response = await client.PostAsync(Url + "/api/whr/battles", body);
+                var json = await response.Content.ReadAsStringAsync();
+
+                // The route, which is the whole claim of this change and holds either way. 404 is
+                // what this answered before the controller was linked.
+                failures += Check((int)response.StatusCode != 404,
+                    "  POST /api/whr/battles reaches the controller (" + (int)response.StatusCode + ")");
+
+                if (ZeroKWeb.Global.LobbyApi != null)
+                {
+                    // Worded with the phrase tools/stack.sh greps for, so it is PRINTED there
+                    // rather than sitting in a temp file nobody reads. A note nobody sees is a
+                    // comment with extra steps.
+                    Console.WriteLine("   note  POST /api/whr/battles answers " + (int)response.StatusCode
+                                      + " against a real lobby server - the site's call to the lobby"
+                                      + " API's GetInternalRating fails on the server's side, and"
+                                      + " MVC 5 makes the same call in-process");
+                    return failures;
+                }
+
+                failures += Check(response.IsSuccessStatusCode,
+                    "  and is served (" + (int)response.StatusCode + ")");
+                failures += Check(response.Content.Headers.ContentType?.MediaType == "application/json",
+                    "  as JSON (" + (response.Content.Headers.ContentType?.MediaType ?? "none") + ")");
+
+                // The battle asked for, and the right number of players on it. A 200 carrying
+                // "[]" passes neither.
+                failures += Check(json.Contains("\"id\":" + battleID),
+                    "  and it is the battle that was asked for (" + Trim(json) + ")");
+                failures += Check(System.Text.RegularExpressions.Regex.Matches(json, "accountId").Count == players,
+                    "  with the fixture's own players on it (" + players + " expected)");
+            }
+
+            return failures;
+        }
+
+        private static string Trim(string text) =>
+            text.Length <= 90 ? text : text.Substring(0, 90) + "...";
+
+        /// <summary>
+        /// The menu the web lobby asks not to be given.
+        ///
+        /// _SiteLayout.cshtml:114 draws the site menu unless Global.IsWebLobbyAccess, and on this
+        /// host that property was a hardcoded `false` with a comment saying session had not been
+        /// decided about. So the port drew the menu for every visitor, including the one who had
+        /// asked not to see it.
+        ///
+        /// Three requests, because the interesting one is the FIRST. The web lobby opens the site
+        /// with ?weblobby= and no cookie yet, so a port that only consulted Request.Cookies would
+        /// get every page right except the one page the web lobby actually opens.
+        ///
+        /// EVERY request here carries zk_lobby, and the first version of this check did not, which
+        /// is why it reported three failures against working code. _SiteLayout has two branches
+        /// and only the second one asks about the web lobby at all: the first draws the menu
+        /// unconditionally, and you reach the second only with ViewBag.Minimal set or the
+        /// zk_lobby cookie present - which is the cookie ZeroKLobby sets on the embedded browser
+        /// (BrowserInterop.cs:21). So a visitor who is not coming from a lobby sees the menu no
+        /// matter what they put in the query string, and that is correct.
+        /// </summary>
+        private static async Task<int> CheckWebLobbyFlag()
+        {
+            Console.WriteLine();
+            Console.WriteLine("the web lobby's menu-less view:");
+
+            var failures = 0;
+            var cookies = new System.Net.CookieContainer();
+            cookies.Add(new Uri(Url), new System.Net.Cookie(GlobalConst.LobbyAccessCookieName, "1") { Path = "/" });
+
+            using (var handler = new HttpClientHandler { UseCookies = true, CookieContainer = cookies })
+            using (var client = new HttpClient(handler))
+            {
+                var plain = await (await client.GetAsync(Url + "/Home/NotLoggedIn"))
+                                  .Content.ReadAsStringAsync();
+                failures += Check(plain.Contains("id=\"menu\""),
+                    "  a visitor from the desktop lobby still gets the site menu");
+
+                var first = await (await client.GetAsync(Url + "/Home/NotLoggedIn?weblobby=1"))
+                                  .Content.ReadAsStringAsync();
+                failures += Check(!first.Contains("id=\"menu\""),
+                    "  and the request that CARRIES ?weblobby= already does not - "
+                    + "the first page is the one the web lobby opens");
+
+                var carried = cookies.GetCookies(new Uri(Url));
+                var stored = false;
+                foreach (System.Net.Cookie cookie in carried)
+                    if (cookie.Name == ZeroKWeb.Global.WebLobbyCookie) stored = true;
+                failures += Check(stored, "  the flag is stored, so it outlives the query string");
+
+                var later = await (await client.GetAsync(Url + "/Home/NotLoggedIn"))
+                                  .Content.ReadAsStringAsync();
+                failures += Check(!later.Contains("id=\"menu\""),
+                    "  and a later page with no query string still has no menu");
+            }
+
+            // The other half of the same condition, which nothing had asked for either: the
+            // layout also honours ?no_menu=1, through Request.Params - a MVC 5 API this port
+            // shims, and one that had never been exercised from a view.
+            var lobbyOnly = new System.Net.CookieContainer();
+            lobbyOnly.Add(new Uri(Url), new System.Net.Cookie(GlobalConst.LobbyAccessCookieName, "1") { Path = "/" });
+            using (var handler = new HttpClientHandler { UseCookies = true, CookieContainer = lobbyOnly })
+            using (var client = new HttpClient(handler))
+            {
+                var hidden = await (await client.GetAsync(Url + "/Home/NotLoggedIn?no_menu=1"))
+                                   .Content.ReadAsStringAsync();
+                failures += Check(!hidden.Contains("id=\"menu\""),
+                    "  and ?no_menu=1 hides it too, which reads Request.Params from a view");
+            }
+
+            return failures;
+        }
+
+        /// <summary>
+        /// The rate limiter answers, which is the half the unit tests cannot say anything about.
+        ///
+        /// Tests.Portable drives DosProtector's arithmetic by hand with a fake clock and proves
+        /// what it counts. None of that says the middleware is REGISTERED, that it is registered
+        /// where static files have already been served, or that a refusal comes back as 429 rather
+        /// than as a 500 from somewhere deeper. This asks over HTTP.
+        ///
+        /// Twenty requests at once against an endpoint that sleeps, because the parallel limit is
+        /// about requests IN FLIGHT: twenty requests that each finish in a millisecond are never
+        /// twenty at once, and would leave this passing against no limiter at all.
+        ///
+        /// It then waits out the window on purpose. Everything after it runs from the same address,
+        /// and leaving ten seconds of request time inside a five-second window would hand the next
+        /// check a 429 that has nothing to do with it.
+        /// </summary>
+        private static async Task<int> CheckRateLimit()
+        {
+            Console.WriteLine();
+            Console.WriteLine("the rate limiter Global.asax installs:");
+
+            var failures = 0;
+            using (var client = new HttpClient())
+            {
+                var burst = new List<Task<HttpResponseMessage>>();
+                for (var i = 0; i < 20; i++) burst.Add(client.GetAsync(Url + "/Harness/Slow?ms=1500"));
+
+                // WHILE the limiter is saturated, a static file still has to come back. This is
+                // the only assertion that pins WHERE the middleware is registered rather than
+                // that it exists: Global.asax exempts static content by testing for a null
+                // handler, and the equivalent here is being registered after UseStaticFiles. Put
+                // it one line higher, in front of the img/ and Resources/ mappings, and this goes
+                // red - which is what it is for, because fifteen parallel requests is one
+                // ordinary page's worth of images and the site would start refusing its own
+                // stylesheets.
+                await Task.Delay(400);
+                using (var fresh = new HttpClient())
+                {
+                    var asset = await fresh.GetAsync(Url + "/img/abuse.png");
+                    failures += Check(asset.IsSuccessStatusCode,
+                        "  a static file is served while the limiter is full, as IIS does ("
+                        + (int)asset.StatusCode + ")");
+                }
+
+                var answers = await Task.WhenAll(burst);
+
+                var refused = answers.Count(x => (int)x.StatusCode == 429);
+                failures += Check(refused > 0,
+                    "  twenty requests at once from one address get some 429s (" + refused + " of 20)");
+
+                // Not all of them: the limit is fifteen in flight, so the first fifteen are served.
+                failures += Check(answers.Count(x => x.IsSuccessStatusCode) > 0,
+                    "  and the ones inside the limit are still served ("
+                    + answers.Count(x => x.IsSuccessStatusCode) + " of 20)");
+
+                var body = "";
+                foreach (var answer in answers)
+                    if ((int)answer.StatusCode == 429) body = await answer.Content.ReadAsStringAsync();
+                failures += Check(body.Contains("Too many requests"),
+                    "  saying why, in the sentence Global.asax uses (\"" + body + "\")");
+
+                foreach (var answer in answers) answer.Dispose();
+
+                // The window has to slide, or a burst would be a ban. Waiting it out is also what
+                // keeps the checks after this one from inheriting a limiter that is still full.
+                await Task.Delay(ZeroKWeb.DosProtector.Window + TimeSpan.FromSeconds(2));
+
+                var after = await client.GetAsync(Url + "/Harness/Slow?ms=1");
+                failures += Check(after.IsSuccessStatusCode,
+                    "  and the same address is served again once the window passes ("
+                    + (int)after.StatusCode + ")");
+            }
+
+            return failures;
+        }
+
+        /// <summary>
+        /// The hourly tick Global.asax runs, which this host did not, so an expired PlanetWars
+        /// role election stayed open forever and the vote never took effect.
+        ///
+        /// Both halves are checked, because only one of them is obvious. That the tick CLOSES an
+        /// expired poll is the fix; that it does not close one before the hour is up is the part
+        /// a careless port gets wrong in the other direction, and it is the difference between
+        /// reproducing Global.asax and running AutoClosePolls on every single request.
+        ///
+        /// The poll is seeded with no votes on purpose. AutoClosePolls applies the result only
+        /// when yes > no, and 0 > 0 is false, so it goes straight to deleting the poll - which
+        /// keeps the check off RoleType hierarchies, faction rights and Global.LobbyApi.GhostPm,
+        /// none of which are the subject here and the last of which is null on a host with no
+        /// lobby server.
+        /// </summary>
+        private static async Task<int> CheckPollAutoClose()
+        {
+            Console.WriteLine();
+            Console.WriteLine("the hourly poll tick:");
+
+            var failures = 0;
+            int roleTypeID, expiredID, gatedID = 0;
+
+            using (var db = new ZkDataContext())
+            {
+                var role = db.RoleTypes.FirstOrDefault(x => x.Name == "Harness Role")
+                           ?? db.RoleTypes.Add(new RoleType
+                           {
+                               Name = "Harness Role",
+                               Description = "Seeded by the host harness",
+                               PollDurationDays = 1,
+                           }).Entity;
+                db.SaveChanges();
+                roleTypeID = role.RoleTypeID;
+
+                // Expired an hour ago, headline, and attached to a role - the three things
+                // AutoClosePolls selects on.
+                var expired = new Poll
+                {
+                    QuestionText = "Harness Expired Role Poll",
+                    IsHeadline = true,
+                    IsVisible = true,
+                    RoleTypeID = roleTypeID,
+                    ExpireBy = DateTime.UtcNow.AddHours(-1),
+                };
+                db.Polls.Add(expired);
+                db.SaveChanges();
+                expiredID = expired.PollID;
+            }
+
+            try
+            {
+                using (var client = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }))
+                {
+                    // The gate first, while the clock still says the hour has not passed - which
+                    // it does, because the process started minutes ago.
+                    PollAutoClose.LastRun = DateTime.UtcNow;
+                    await client.GetAsync(Url + "/Home/NotLoggedIn");
+                    failures += Check(PollExists(expiredID),
+                        "  an expired poll survives a request inside the hour");
+
+                    // Then move the clock back past the interval, exactly as a running site does
+                    // by waiting, and ask for one page.
+                    PollAutoClose.LastRun = DateTime.UtcNow - PollAutoClose.Interval - TimeSpan.FromMinutes(1);
+                    await client.GetAsync(Url + "/Home/NotLoggedIn");
+
+                    failures += Check(!PollExists(expiredID),
+                        "  and the tick closes it once the hour has passed");
+
+                    // And the hour is claimed again. A SECOND expired poll, created now, has to
+                    // survive the next request - otherwise the tick is running on every request
+                    // and the interval is doing nothing.
+                    //
+                    // The first version of this check seeded both polls up front and expected the
+                    // second to survive. It does not, and should not: AutoClosePolls closes every
+                    // expired poll it finds in one pass, so one tick takes both. The check was
+                    // wrong, not the tick.
+                    gatedID = SeedExpiredRolePoll(roleTypeID, "Harness Poll After The Tick");
+                    await client.GetAsync(Url + "/Home/NotLoggedIn");
+                    failures += Check(PollExists(gatedID),
+                        "  and the hour is claimed, so the next one waits for the next tick");
+                }
+                return failures;
+            }
+            finally
+            {
+                using (var db = new ZkDataContext())
+                {
+                    foreach (var id in new[] { expiredID, gatedID })
+                    {
+                        var poll = db.Polls.FirstOrDefault(x => x.PollID == id);
+                        if (poll != null) db.Polls.Remove(poll);
+                    }
+                    var role = db.RoleTypes.FirstOrDefault(x => x.RoleTypeID == roleTypeID);
+                    if (role != null) db.RoleTypes.Remove(role);
+                    db.SaveChanges();
+                }
+            }
+        }
+
+        private static int SeedExpiredRolePoll(int roleTypeID, string question)
+        {
+            using (var db = new ZkDataContext())
+            {
+                var poll = new Poll
+                {
+                    QuestionText = question,
+                    IsHeadline = true,
+                    IsVisible = true,
+                    RoleTypeID = roleTypeID,
+                    ExpireBy = DateTime.UtcNow.AddHours(-1),
+                };
+                db.Polls.Add(poll);
+                db.SaveChanges();
+                return poll.PollID;
+            }
+        }
+
+        private static bool PollExists(int pollID)
+        {
+            using (var db = new ZkDataContext()) return db.Polls.Any(x => x.PollID == pollID);
         }
 
         /// <summary>
@@ -2370,18 +3214,27 @@ namespace ZeroKWeb.Host
                 return seeded;
             });
 
-            // Recorded, not asserted - there is no blob storage here and the endpoint needs one.
+            // This was a NOTE until the defect behind it was fixed, and it is an assertion now.
+            //
+            // With no blob storage configured, ReplayStorage.GetFileContent used to dereference a
+            // null container client and the page was a 500 - for the moderators who are the only
+            // people who can reach it, on any deployment that has not set ReplaysConnectionString.
+            // The constructor already traced a warning about exactly that and nothing connected
+            // the two.
+            //
+            // "No infolog stored" is the right answer here rather than a 404: the battle exists,
+            // the page exists, and what is missing is the file. The assertion is on the BODY,
+            // because a 200 carrying an exception page would pass a status check.
             failures += await AsModerator(async moderator =>
             {
                 int battleID;
                 using (var db = new ZkDataContext()) battleID = db.SpringBattles.OrderBy(x => x.SpringBattleID).First().SpringBattleID;
 
                 var logs = await moderator.GetAsync(Url + "/Battles/Logs/" + battleID);
-                Console.WriteLine("   note  /Battles/Logs answers " + (int)logs.StatusCode
-                                  + " with no blob storage configured - ReplayStorage.GetFileContent "
-                                  + "dereferences a null container client, on both stacks. "
-                                  + "ReplaysController.Download catches and falls back to disk; this does not.");
-                return 0;
+                var body = await logs.Content.ReadAsStringAsync();
+                return Check(logs.IsSuccessStatusCode && body.Contains("No infolog stored"),
+                    "  /Battles/Logs says so plainly with no blob storage, rather than 500ing ("
+                    + (int)logs.StatusCode + ", \"" + body.Trim() + "\")");
             });
 
             return failures;
@@ -2465,7 +3318,9 @@ namespace ZeroKWeb.Host
                 var failures = 0;
                 using (var client = new HttpClient())
                 {
-                    var got = await client.GetAsync(Url + "/Replays/Download?name=" + name);
+                    // /Replays/{name}, which is the only shape that works. See the note below
+                    // about /Replays/Download?name=, which this check used to ask for.
+                    var got = await client.GetAsync(Url + "/Replays/" + name);
                     var bytes = await got.Content.ReadAsByteArrayAsync();
 
                     failures += Check(got.IsSuccessStatusCode,
@@ -2485,10 +3340,36 @@ namespace ZeroKWeb.Host
                     failures += Check(Directory.Exists(folder),
                         "  through SpringieDataDir, which is a directory here (" + folder + ")");
 
-                    var missing = await client.GetAsync(Url + "/Replays/Download?name=not-a-replay.sdfz");
-                    Console.WriteLine("   note  a replay that is not there answers " + (int)missing.StatusCode
-                                      + " - GetLocalFileContent returns null and File(null, ...) throws, "
-                                      + "on both stacks");
+                    // The route EATS the action segment, and that is the point of this note.
+                    // Replays/{name} sits above the default route and its first segment after
+                    // "Replays" is the file name, so /Replays/Download?name=x binds name from the
+                    // ROUTE - "Download" - and the query string never gets a say. Route values
+                    // beat the query string on both stacks, and MVC 5 declares the same template
+                    // with name = UrlParameter.Optional, so this URL has never worked in
+                    // production. It worked HERE, and this check asked for it, only because the
+                    // route was missing and the default one bound ?name= instead. A check that
+                    // passed BECAUSE of the defect next to it.
+                    var shadowed = await client.GetAsync(Url + "/Replays/Download?name=" + name);
+                    Console.WriteLine("   note  /Replays/Download?name= answers " + (int)shadowed.StatusCode
+                                      + " - Replays/{name} binds name=\"Download\" and the query is"
+                                      + " ignored, on both stacks");
+
+                    // Same cause, and it costs nothing: /Replays and /Replays/Index reach Download
+                    // too, so Index() is unreachable. It returns Content("") and nothing in the
+                    // views or the controllers links to it, which is why no one has noticed.
+                    var index = await client.GetAsync(Url + "/Replays/Index");
+                    Console.WriteLine("   note  /Replays/Index answers " + (int)index.StatusCode
+                                      + " for the same reason - ReplaysController.Index is dead on"
+                                      + " both stacks, and returns an empty page anyway");
+
+                    // Was a note - "File(null, ...) throws on both stacks" - and is an assertion
+                    // now that the defect behind it has been reviewed and fixed. 404 rather than
+                    // the Content("No such ...") this codebase usually writes, because a browser
+                    // handed 200 and a sentence saves the sentence as a .sdfz.
+                    var missing = await client.GetAsync(Url + "/Replays/not-a-replay.sdfz");
+                    failures += Check((int)missing.StatusCode == 404,
+                        "  a replay that is not there is a 404, not a 500 ("
+                        + (int)missing.StatusCode + ")");
                 }
                 return failures;
             }
@@ -2507,11 +3388,11 @@ namespace ZeroKWeb.Host
         /// survives a byte array that came out of a varbinary column. This does, over
         /// MissionsController.File, which is what a player's client actually downloads.
         ///
-        /// Note the URL: the action takes `name`, and the default route calls its third segment
-        /// `id`, so /Missions/File/1 binds NOTHING and ends in a 500 from Single(). ?name=1 is the
-        /// shape that works - the parameter accepts an id or a name, which is why it parses. That
-        /// is true on MVC 5 as well; it is routing, not a port defect, and it is written down here
-        /// because it looks exactly like one.
+        /// Note the URL, and the correction in it: this said that /Missions/File/1 ending in a
+        /// 500 was "routing, not a port defect", because the default route calls a third segment
+        /// `id` and the action takes `name`. That was wrong. Global.asax declares
+        /// Missions/File/{name} explicitly, and the 500 was this host never registering it. Both
+        /// shapes are asked for below and both now answer 200.
         /// </summary>
         private static async Task<int> CheckMissionDownloads()
         {
@@ -2545,6 +3426,15 @@ namespace ZeroKWeb.Host
                         "  advertising Accept-Ranges: bytes");
 
                     // The part the harness endpoint cannot tell you: a real action, a real column.
+                    // The ROUTE form. Global.asax maps Missions/File/{name}, and this check used
+                    // ?name= until that route was ported - at which point the comment here said the
+                    // 500 from /Missions/File/5011 was "routing, not the port". It was the port:
+                    // MVC 5 has the route and this host did not.
+                    var byRoute = await client.GetAsync(Url + "/Missions/File/" + missionID);
+                    var routeBytes = await byRoute.Content.ReadAsByteArrayAsync();
+                    failures += Check(byRoute.IsSuccessStatusCode && routeBytes.Length == mutator.Length,
+                        "  and /Missions/File/{name} reaches it too (" + (int)byRoute.StatusCode + ")");
+
                     var request = new HttpRequestMessage(HttpMethod.Get, Url + "/Missions/File?name=" + missionID);
                     request.Headers.Range = new System.Net.Http.Headers.RangeHeaderValue(1, 3);
                     var partial = await client.SendAsync(request);
@@ -2715,13 +3605,31 @@ namespace ZeroKWeb.Host
                                       + "with LinkCount > 0 and this fixture has " + downloadable + " of them");
                 }
 
-                // Recorded, not asserted. Fixing it is a production behaviour change and belongs in
-                // its own review, not in a line inside a port branch.
+                // The SAME null, in the handler next door, and this one is fixed - because the
+                // client has a branch for an empty answer. TorrentDownloader.cs:66 reads
+                //
+                //     if (e == null || e.links == null || e.torrent == null || e.links.Count == 0)
+                //
+                // and treats that as "not registered or has no links". A 500 instead throws inside
+                // Query and lands in the generic catch above it. Both end at down.Finish(false),
+                // so this changes which reason a client is given and nothing else.
+                var unknown = await Post("DownloadFileRequest {\"InternalName\":\"no_such_map_at_all\"}");
+                var unknownBody = await unknown.Content.ReadAsStringAsync();
+                failures += Check(unknown.IsSuccessStatusCode && unknownBody.Contains("DownloadFileResponse"),
+                    "  an unknown name is an empty DownloadFileResponse, not a 500 ("
+                    + (int)unknown.StatusCode + ", " + unknownBody.Length + " bytes)");
+
+                // Recorded, not asserted, and deliberately NOT fixed the same way - see the note.
                 var miss = await Post("GetResourceDataRequest {\"InternalName\":\"no_such_map_at_all\"}");
-                Console.WriteLine("   note  a resource that does not exist answers " + (int)miss.StatusCode
-                                  + " with " + (await miss.Content.ReadAsStringAsync()).Length
-                                  + " bytes - the handler returns null and the serializer dereferences it, "
-                                  + "on both stacks");
+                Console.WriteLine("   note  GetResourceDataRequest for a name that does not exist still answers "
+                                  + (int)miss.StatusCode + " with "
+                                  + (await miss.Content.ReadAsStringAsync()).Length
+                                  + " bytes, on both stacks - and an empty response would be WORSE than the 500 "
+                                  + "here: PlasmaResourceChecker.cs:307 treats a NULL result as 'ask later' and "
+                                  + "anything non-null as a resource it now knows, so it would copy "
+                                  + "result.InternalName and result.ResourceType straight off an empty object. "
+                                  + "Fixing it needs a wire representation of null that Query turns back into "
+                                  + "null, which is a protocol decision rather than a one-line one");
             }
 
             return failures;
@@ -3247,14 +4155,23 @@ namespace ZeroKWeb.Host
                         path + " renders for a signed-in user (" + (int)response.StatusCode + ", " + html.Length + " bytes)");
                 }
 
-                // /Wiki is NOT a page here, and that is correct rather than a gap. Asked for no
-                // node it looks for a wiki thread, finds none - the fixture has no forum posts -
-                // and sends you to create it. The first version of this check expected HTML and
-                // failed; the behaviour was right and the expectation was wrong.
+                // /Wiki asked for no node has TWO correct answers, and which one you get is a
+                // property of the rows. WikiController.Index looks up WikiKey == node with node
+                // null, which on EF Core is WikiKey IS NULL - and that is every ordinary forum
+                // thread, not none of them. On the committed fixture there are no threads yet, so
+                // it finds nothing and redirects you to create the page; on a database that has
+                // been browsed it renders whichever thread sorts first as a wiki page, which is
+                // odd but is the controller's own doing and not the port's. This check asserted
+                // the 302 and so asserted an empty database: five leftover threads turned it red
+                // while nothing was wrong. What is actually worth holding is that neither answer
+                // is a crash.
                 var wiki = await moderator.GetAsync(Url + "/Wiki");
-                signedIn += Check((int)wiki.StatusCode == 302
-                                  && (wiki.Headers.Location?.ToString() ?? "").Contains("/Forum/NewPost"),
-                    "/Wiki with no node offers to create it (" + (int)wiki.StatusCode + " -> " + wiki.Headers.Location + ")");
+                var wikiHtml = await wiki.Content.ReadAsStringAsync();
+                var offersToCreate = (int)wiki.StatusCode == 302
+                                     && (wiki.Headers.Location?.ToString() ?? "").Contains("/Forum/NewPost");
+                signedIn += Check(offersToCreate || (wiki.IsSuccessStatusCode && wikiHtml.Contains("</html>")),
+                    "/Wiki with no node either offers to create it or renders a thread ("
+                    + (int)wiki.StatusCode + (offersToCreate ? " -> " + wiki.Headers.Location : "") + ")");
 
                 return signedIn;
             });
@@ -3295,10 +4212,52 @@ namespace ZeroKWeb.Host
                                   && !body.Contains("at ZeroKWeb.") && !body.Contains("Exception"),
                     "and NOT to the client - the response carries no exception text ("
                     + body.Length + " bytes)");
+
+                // ...and all the way to the page a moderator actually looks at. The assertion
+                // above proves the Trace CALL happens; it would pass just as well with no listener
+                // installed, which is what this host did for the whole of its life - the call went
+                // nowhere, LogEntries stayed empty, and Admin/TraceLogs rendered a working page
+                // with nothing in it. The capture listener above is the harness's own, so it
+                // cannot tell the difference. Only the database can.
+                //
+                // Polled rather than read once: ZkServerTraceListener writes asynchronously and
+                // does not await, so the row lands shortly after the response does.
+                var stored = false;
+                for (var attempt = 0; attempt < 50 && !stored; attempt++)
+                {
+                    using (var db = new ZkDataContext())
+                        stored = db.LogEntries.Any(x => x.Message.Contains("harness-deliberate-failure"));
+                    if (!stored) await Task.Delay(100);
+                }
+                failures += Check(stored, "and into LogEntries, which is the site's own error log");
+
+                // UNFILTERED, and that is not a detail. The first version asked for
+                // /Admin/TraceLogs?Text=harness-deliberate-failure, and the page echoes the search
+                // text back into its own filter box - so Contains() matched the form field and the
+                // check passed with the listener removed and the table empty. A false pass, found
+                // by the control that removes the listener, in the check written to prove the
+                // listener works. Asking for the page with no filter leaves the rows as the only
+                // place that string can come from.
+                failures += await AsModerator(async moderator =>
+                {
+                    var page = await (await moderator.GetAsync(Url + "/Admin/TraceLogs"))
+                                     .Content.ReadAsStringAsync();
+                    return Check(page.Contains("harness-deliberate-failure"),
+                        "and Admin/TraceLogs shows it, which is the whole path end to end");
+                });
             }
             finally
             {
                 System.Diagnostics.Trace.Listeners.Remove(capture);
+
+                // The harness leaves the fixture as it found it. LogEntries is not in the set the
+                // stack job counts, but a check that writes rows and leaves them is how a database
+                // stops being a fixture.
+                using (var db = new ZkDataContext())
+                {
+                    var mine = db.LogEntries.Where(x => x.Message.Contains("harness-deliberate-failure")).ToList();
+                    if (mine.Count > 0) { db.LogEntries.RemoveRange(mine); db.SaveChanges(); }
+                }
             }
 
             return failures;

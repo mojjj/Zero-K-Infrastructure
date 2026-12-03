@@ -166,6 +166,21 @@ jobs:
       - name: Check the diverged views still differ the way they are recorded to
         run: ./tools/check-diverged-views.py
 
+      # The seven custom routes Global.asax declares and the port did not, for most of the
+      # port's life. Nothing noticed, because every action they reach takes its parameters by
+      # NAME, so the query-string form answers 200 with the route missing entirely:
+      # /Static?name=UnitGuide works, /Static/UnitGuide was a 404, and the harness asked for
+      # the first one. Two route tables drift; this compares them as tables.
+      - name: Check the two route tables declare the same routes
+        run: ./tools/check-routes.py
+
+      # The three _ViewImports.cshtml files decide what namespaces every view in each project can
+      # see. The compiler catches an import REMOVED from one - the same views compile in more than
+      # one project - and cannot catch one ADDED to one, which leaves every view compiling in both
+      # while an Html helper resolves to a different extension method in each.
+      - name: Check the view imports are the same in every project
+        run: ./tools/check-view-imports.py
+
       - name: Check that the checks fail when they can see nothing
         run: ./tools/check-the-checks.sh
 

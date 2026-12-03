@@ -509,6 +509,69 @@ Measured against the running host, not assumed:
 to turn off. `requestPathInvalidCharacters` and `requestValidationMode` have their own section
 above.
 
+## The harness endpoints, and why they are off by default (2026-10-03)
+
+`HarnessController` lives in `ZeroKWeb.Host`, which is both the thing that runs the checks and
+the thing that serves the site. So whatever that project is deployed as would serve the harness's
+own endpoints, under guessable paths and with no authentication in front of them:
+
+| | |
+|---|---|
+| `/Harness/Whoami` | names the signed-in account, its AccountID and its AdminLevel |
+| `/Harness/Throw` | makes the site answer 500 on demand |
+| `/Harness/Upload` | accepts a file |
+| `/Harness/Ipn` | reads a raw request body |
+| `/Harness/Token` | hands out an anti-forgery token |
+| `/Harness/Slow` | sleeps for as long as it is asked to, up to five seconds |
+| `/Harness/Login`, `/Harness/Logout` | a second sign-in form, without the real one's CSRF handling |
+
+None of them is a way in - `Login` does the same password check `Home/Logon` does - but several
+are free reconnaissance and one is a cheap way to tie up connections.
+
+They are therefore **off whenever this host is serving**, and answer `404` rather than `403`,
+because a `403` tells you the endpoint is there. Two things turn them on:
+
+- **this process running its own checks** - the harness is the caller, in the same process;
+- **`ZK_HARNESS_ENDPOINTS=1`**, which `tools/stack.sh` sets on the site container because the
+  lobby probe asks `/Harness/Whoami` to prove single sign-on left the player signed in.
+
+`tools/stack.sh` also runs the control: the same image, the same command, one environment
+variable fewer, on a second port. `/Harness/Whoami` answers 404 there and `/Home/NotLoggedIn`
+still answers 200, so it is the endpoints that are gone and not the container that is broken.
+
+**If this project is deployed, deploy it without that variable.** The default is already right;
+this is written down so that setting it "to make the checks pass" in production is a decision
+somebody has to make on purpose.
+
+## The site's own error log, and who writes it now (2026-10-03)
+
+`Admin/TraceLogs` reads the `LogEntries` table. Nothing writes that table unless a
+`ZkServerTraceListener` is on `Trace.Listeners`, and on .NET Framework exactly one thing puts it
+there: `Global.StartApplication`, which the .NET 9 host does not call.
+
+So the port traced into the void. `Program.cs` already called `Trace.TraceError` for an unhandled
+request exception - deliberately, and with a comment saying it was the half that belongs to
+serving a request - but the listener that turns a trace into a row was never installed. The site's
+own error log was permanently empty, and a check asserting `Admin/TraceLogs` renders passed
+against an empty page.
+
+The host installs it now, and a check follows an exception all the way through: `/Harness/Throw`
+-> `Trace.TraceError` -> `LogEntries` -> the `Admin/TraceLogs` page.
+
+### The lobby server half, which is a decision rather than a bug
+
+Before Phase 1 the lobby server ran inside the website's worker process, so the website's listener
+caught **its** traces too. `ZkLobbyServer.Standalone` installs a `ConsoleTraceListener` instead, so
+in the split architecture its traces go to the container's stdout and not to `LogEntries`.
+
+That is a real change in where a moderator looks for lobby-server errors, and it is left alone
+here on purpose. Every trace becomes its own `ZkDataContext` and one `LogEntries` insert - which is
+why `LegacyCallReporter` reports counts rather than calls - and a lobby server is far chattier than
+a website. Restoring the old behaviour is one line in `ZkLobbyServer.Standalone/Program.cs`;
+whether a busy server should write a row per trace is a question for whoever runs it.
+
+`docker logs` is where those traces are today.
+
 ## Related work in progress
 
 `ILobbyServerApi` (see `ZkLobbyServer/ILobbyServerApi.cs`) is the seam introduced so the
