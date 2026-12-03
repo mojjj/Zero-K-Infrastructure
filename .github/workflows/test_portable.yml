@@ -72,8 +72,35 @@ jobs:
       - name: Check no action writes on a GET
         run: ./tools/check-get-writes.py
 
+      - name: Check every C# file is in a project
+        run: ./tools/check-orphaned-sources.py
+
+      # A P/Invoke compiles everywhere and only fails when it runs. kernel32 in
+      # TcpTransportServerListener.Bind threw on Linux, Bind retried 120 times and gave up, and the
+      # server came up with its API listening and no player port - invisible to every build here.
+      # This does not judge whether a call is guarded; it names the libraries and demands a written
+      # verdict for each, failing if the set changes in either direction.
+      - name: Check the lobby server's native calls against their verdicts
+        run: ./tools/check-native-calls.py
+
+      # The other platform dependency, and it fails the same way: System.Drawing.Common is
+      # Windows-only on .NET 9, so new use here breaks no build and throws when the line finally
+      # runs on Linux. The surface was cut from 7 files to 3; this holds it there. It reads source
+      # rather than trusting a build, because a single failed declaration stops Roslyn binding
+      # method bodies across the whole compilation - which is how one file used Bitmap throughout
+      # and contributed none of the 84 errors that measured this.
+      - name: Check the lobby server's System.Drawing surface
+        run: ./tools/check-gdi-surface.py
+
       - name: Check the lobby-server seam
         run: dotnet run --project ZkData.Core -- seam --check
+
+      # The lobby server on .NET 9. It links the same production sources the Framework server
+      # runs, so a green build here means the whole chain - PlasmaShared, LobbyClient,
+      # MonoTorrent, PlasmaDownloader, ZkLobbyServer - still compiles off Framework. A change
+      # that reaches for a Framework-only API fails here rather than at the eventual switch.
+      - name: Build the lobby server on .NET 9
+        run: dotnet build ZkLobbyServer.Core -warnaserror:NU1605
 
       - name: Test report
         # run even if the tests failed, but not for a PR from a fork

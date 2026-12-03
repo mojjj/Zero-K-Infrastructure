@@ -13,10 +13,25 @@
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+# Written out rather than inlined: an earlier one-liner used ${VAR:-:ro}, which expands to the
+# variable's VALUE when it is set, so the mount became /mnt/extra1 and the engine vanished.
+MOUNT_SUFFIX=":ro"
+[ -n "${ZK_DOTNET_MOUNT_RW:-}" ] && MOUNT_SUFFIX=""
 CACHE="${ZK_NUGET_CACHE:-$HOME/.nuget/packages}"
 mkdir -p "$CACHE"
 
-exec docker run --rm -i \
+# ZK_DOTNET_NAME names the container so a caller that starts a long-running server can stop it
+# again: killing the `docker run` client does not reliably stop what it started, and a stray
+# container keeps holding the port that the next run needs.
+# ZK_DOTNET_MOUNT mounts one extra host directory read-only at /mnt/extra, for things that must
+# NOT live in the repository - the Spring engine above all. It is ~42MB, it is not ours, and this
+# checkout is synced by Synology Drive, so an engine dropped in the tree would be replicated and
+# would keep reappearing after deletion.
+exec docker run --rm -i ${ZK_DOTNET_NAME:+--name "$ZK_DOTNET_NAME"} \
+    ${ZK_DOTNET_MOUNT:+-v "$ZK_DOTNET_MOUNT:/mnt/extra$MOUNT_SUFFIX"} \
+    ${ZK_DOTNET_MOUNT:+-e ZK_UNITSYNC_DIR=/mnt/extra} \
+    ${ZK_DOTNET_MOUNT:+-e SPRING_DATADIR=/mnt/extra} \
     --network host \
     -u "$(id -u):$(id -g)" \
     -v "$REPO:/repo" \
@@ -27,6 +42,8 @@ exec docker run --rm -i \
     -e DOTNET_NOLOGO=1 \
     -e DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE=1 \
     -e ZK_CONNECTION_STRING="${ZK_CONNECTION_STRING:-}" \
+    -e ZK_BATTLE_CONTEXT_OUT="${ZK_BATTLE_CONTEXT_OUT:-}" \
+    -e ZK_BATTLE_CONTEXT_IN="${ZK_BATTLE_CONTEXT_IN:-}" \
     -w /repo \
     mcr.microsoft.com/dotnet/sdk:9.0 \
     dotnet "$@"

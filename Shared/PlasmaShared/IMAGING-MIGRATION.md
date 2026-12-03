@@ -359,3 +359,158 @@ the backfill question below and is not the port's to answer.
 
 Only step 1 is verifiable in this repository today. Steps 2-4 need either a test
 deployment or the native unitsync library.
+
+## The lobby server, measured 2026-09-28
+
+`ZkLobbyServer.Core` still references `System.Drawing.Common`. The website's half of this job is
+done - `Images.Processor` is ImageSharp - but the lobby server compiles a different set of files,
+and this is what it would take to get it off the package.
+
+**Nothing the CI check walks touches it.** The server starts, registers an account, logs in, joins
+a channel and opens a battle on .NET 9 without a single GDI+ call, which is why none of this has
+surfaced as a failure. What touches it is map imagery, on the same path as the engine.
+
+### How big it is, and why that number is a floor
+
+Removing the `PackageReference` and building gives **84 errors across 7 files**:
+
+| errors | file |
+|---|---|
+| 24 | `Utils.cs` - the shared resize/JPEG helpers |
+| 16 | `ResizedImageCache.cs` |
+| 14 | `UnitSyncLib/UnitSync.cs` |
+| 14 | `Diagrams/Node.cs` |
+| 12 | `UnitSyncLib/Map.cs` |
+| 2 | `Imaging/GdiPixelBridge.cs` |
+| 2 | `Diagrams/Diagram.cs` |
+
+**That table is a lower bound, not the answer, and the reason is worth knowing before anyone
+repeats the measurement.** `Imaging/SystemDrawingImageProcessor.cs` is in the same compilation -
+`-getItem:Compile` lists it - and it uses `Image`, `Bitmap`, `Graphics` and `InterpolationMode`
+throughout. It contributes **zero** of the 84. Compiled on its own against net9 without the
+package it produces **46 errors**.
+
+The cause is Roslyn declaration-error masking, the same trap the EF Core port hit: `Utils.cs` line
+22 is `using Encoder = System.Drawing.Imaging.Encoder;`, an alias that fails to bind. A failed
+declaration stops method-body binding **across the whole compilation**, and every GDI+ use in
+`SystemDrawingImageProcessor` is inside a method body. So one build reports the files whose
+*declarations* break and hides every file whose *bodies* do.
+
+To get the real set, fix the declaration errors first and rebuild, repeatedly, or compile
+suspected files in isolation:
+
+    <Compile Include="the/one/file.cs" />   with EnableDefaultItems=false
+
+(and set `EnableDefaultEmbeddedResourceItems=false` too, or the build fails on a `**/*.resx` glob
+before it ever reaches the compiler - which looks exactly like "no errors").
+
+### What it would take
+
+`Utils.cs`, `ResizedImageCache.cs` and `GdiPixelBridge.cs` are library-swap work: the seam already
+exists, and these are the callers that have not moved through it. `Diagrams/*` draws the galaxy
+map and is website code that the lobby server only compiles because `ZkLobbyServer.Core` globs all
+of PlasmaShared - **excluding it is probably cheaper than porting it**, and would want checking
+against what actually references it rather than against the file's name.
+
+`UnitSync.cs` and `Map.cs` are the awkward ones this document already flagged: they receive raw
+pixel buffers from the native library and wrap them in `Bitmap`. That is interop marshalling, not
+a library swap, and it cannot be tested without unitsync and real map files. `tools/native-calls.txt`
+records that the `unitsync` name resolves correctly on Linux - measured - but no entry point of the
+135 has ever been called.
+
+### Narrowed, 2026-09-28: 84 errors across 7 files down to 28 across 3
+
+Most of that surface was code the lobby server compiles but cannot reach. Decided by what
+references each file, not by what it is called:
+
+| removed from `ZkLobbyServer.Core` | why |
+|---|---|
+| `Diagrams/Node.cs`, `Diagrams/Diagram.cs` | `GalaxyDesigner`, a Windows-only WPF app, is their only consumer anywhere in the repository. `port-sources.props` already links `Vector.cs` alone for the same reason |
+| `Utils.Imaging.cs` (new) | `GetResized`, `GetResizedWithCache`, `SaveJpeg`, `ToBytes`, split out of `Utils.cs` the way `Utils.Enumerable.cs` and `Utils.Polyfills.cs` already were. Every caller is ZeroKLobby, ChobbyLauncher or AutoRegistrator - all Framework, all Windows |
+| `ResizedImageCache.cs` | reached only through `Utils.GetResizedWithCache` |
+| `Imaging/SystemDrawingImageProcessor.cs` | nothing anywhere instantiates it; `Images.Processor` names the ImageSharp one. Kept in PlasmaShared so that choice stays one line to revert |
+
+What is left is exactly what this document always said was the hard part, and nothing else:
+
+| errors | file |
+|---|---|
+| 14 | `UnitSyncLib/UnitSync.cs` |
+| 12 | `UnitSyncLib/Map.cs` |
+| 2 | `Imaging/GdiPixelBridge.cs` |
+
+All three are the native-buffer-to-`Bitmap` interop. That is not a library swap and it cannot be
+tested without unitsync and real map files, so the package reference stays until it can be.
+
+**A warning about measuring this, earned twice in one afternoon.** Do not delete the package with
+`sed -i '/System.Drawing.Common/d'`: this file now contains that string inside an XML comment, and
+removing that line leaves malformed XML. MSBuild then fails with `MSB4067` at project-load time,
+compiles nothing, and reports **zero** compile errors - which reads exactly like success. Remove
+the `<PackageReference>` element specifically, and check the exit code rather than a grep of the
+output. The same mistake in a different costume as the `**/*.resx` one above.
+
+### The blocker is one function, measured 2026-09-28
+
+The three remaining files were called "the awkward one... interop marshalling, not a library swap,
+and it cannot be tested without unitsync and real map files". Both are now fetchable -
+`tools/fetch-engine.sh` gets a 42MB engine and a 333KB map from the projects' own distribution -
+so it was tested. On .NET 9 on Linux, against the real engine and a real map:
+
+| step | result |
+|---|---|
+| `GetMapCount()` | 1 |
+| `GetMapName(0)` | `Bluescreen fields v2` |
+| `GetMinimap(name, 0)` | a real pointer |
+| `Marshal.Copy` of the buffer | 2,097,152 bytes = 1024x1024x2, RGB565 |
+| `PixelBuffers.Rgb565ToRgb24` | 3,145,728 bytes, first pixel rgb(0,121,214) |
+| `GdiPixelBridge.FromRgb24` | **throws** `TypeInitializationException` |
+
+**Everything except the last line already works without GDI+.** The interop binds and marshals,
+the buffer arrives intact, and the 5-6-5 unpacking is `PixelBuffers`, which is managed, portable
+and already pinned against GDI+ itself for all 65,536 values on the Windows job. What fails is
+only the final step that turns a finished RGB24 byte array into an image object.
+
+So this is not the rewrite the note above feared. `GdiPixelBridge.FromRgb24` needs an ImageSharp
+twin, and the type flowing out of `UnitSync.GetSquareMinimap` and stored on `Map.Minimap` has to
+stop being `System.Drawing.Bitmap`. That second half is the real work: `Map.Minimap` is consumed by
+the Framework stack too, so it is a decision about what both stacks carry, not a swap.
+
+`Tests.Portable/UnitSyncEngineTests` holds the measured half down. It stops before
+`GdiPixelBridge` deliberately - not only because that would throw, but because
+`ImagesProcessorChoiceTests` asserts this assembly has **no** System.Drawing.Common reference, and
+linking that file would add one. `Marshal.Copy` does what `GdiPixelBridge.CopyFrom` does.
+
+### Done, 2026-09-28: the compat twin, and System.Drawing.Common is gone from the port
+
+`MapImage` is a compat twin in the idiom the rest of the port uses:
+
+| file | stack | what it holds |
+|---|---|---|
+| `Imaging/MapImage.cs` | net48 | a `System.Drawing.Image`, built by `GdiPixelBridge` - so map registration produces exactly the bytes it did before |
+| `Imaging/MapImageCore.cs` | net9 | unitsync's RGB24 pixels and a `Size`. ImageSharp is reached for only to resize or encode |
+
+`UnitSync` and `Map` name `MapImage` and neither knows which half it got.
+`Map.Minimap`/`Heightmap`/`Metalmap` change type, which is safe because all three are
+`[NonSerialized]`, `[XmlIgnore]` and `[JsonIgnore]` - nothing ever persisted them.
+
+`NativeBuffer.CopyFrom` was split out of `GdiPixelBridge`: it is `Marshal.Copy` and never needed
+GDI+, so the .NET 9 build no longer links a file full of `Bitmap` to get at it. `GdiPixelBridge`
+now has exactly one caller, the Framework half of the twin.
+
+**The result is that no project in this repository references `System.Drawing.Common` any more** -
+not `ZkLobbyServer.Core`, and not `ZkData.Core`, which carried it "COMPILE-TIME ONLY" because
+`Map` declared `Bitmap` members. Verified by exit code and by the built assemblies, which contain
+no reference to it. That removal is the guard: a `Bitmap` added to anything either project
+compiles no longer resolves.
+
+Proven end to end on .NET 9 on Linux, against the real engine and a real map, in
+`Tests.Portable/UnitSyncEngineTests`:
+
+    GetMinimap -> 2,097,152 bytes RGB565 -> Rgb565ToRgb24 -> MapImage -> ToBytes(256)
+        -> 6,019 bytes of JPEG, header FF D8
+
+The step that threw `TypeInitializationException` in the measurement above now completes.
+
+**What is deliberately unchanged:** the Framework stack still uses GDI+, so the images
+AutoRegistrator uploads are byte-for-byte what they were. The two halves ask for bicubic and will
+not agree pixel-for-pixel if the .NET 9 path ever registers maps - the same caveat recorded when
+`Images.Processor` moved to ImageSharp, and the same answer: nothing stored is touched.
