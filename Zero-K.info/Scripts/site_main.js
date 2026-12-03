@@ -91,7 +91,71 @@ function ReplaceHistory(params) {
     window.history.replaceState(params, "", BuildHistoryUrl(window.location.toString(), params));
 }
 
-if (typeof module !== "undefined" && module.exports) module.exports = { BuildHistoryUrl: BuildHistoryUrl };
+/*
+    A POST from script, carrying the anti-forgery token the page was rendered with.
+
+    The rating stars used $.get, which made rating a map or a mission a GET: a crafted link set
+    somebody else's rating, and [ValidateAntiForgeryToken] could not be used because there was no
+    token anywhere in the request. Use this instead of $.post so the token cannot be forgotten.
+
+    The token is read from any @Html.AntiForgeryToken() on the page - they are all equivalent for a
+    given visitor and request, so the first one will do. Returns null and does NOT send when the
+    page has none, because a POST that silently 400s is worse than one that never leaves: the
+    caller can say so.
+*/
+function ZkPost(url, data, done) {
+    var token = $('input[name="__RequestVerificationToken"]').first().val();
+    if (!token) return null;
+    var payload = $.extend({}, data || {});
+    payload.__RequestVerificationToken = token;
+    return $.post(url, payload, done);
+}
+
+/*
+    Asks a question, puts the answer in one of the form's fields, and lets the submit go ahead.
+
+    Use as onsubmit="return ZkPrompt(this, 'text', 'What is your slogan?', 'vote me!');".
+
+    It replaces a pattern that did the same thing to a link's own href:
+
+        onclick="var text = prompt(...); if (text != null) $(this).attr('href', $(this).attr('href') + '&text=' + text);"
+
+    which had three faults. The link was a GET, so a crafted one started a poll in the visitor's
+    name. The answer was pasted into a URL unescaped, so a slogan containing & or # was truncated
+    or mangled. And cancelling the prompt left the navigation to happen anyway, because the handler
+    returned undefined - the poll was created with no text at all.
+
+    Returning false cancels the submit, which is the fix for the third.
+*/
+function ZkPrompt(form, field, question, suggestion) {
+    var answer = prompt(question, suggestion);
+    if (answer === null) return false;
+    $(form).find('input[name="' + field + '"]').val(answer);
+    return true;
+}
+
+/*
+    Casts a forum vote, from the onclick of the +N / -N / cancel controls.
+
+    They were <a href> - GETs - so a crafted link voted on the visitor's behalf, and they could not
+    become forms: the vote widget renders inside PostList's Ajax.BeginForm, which is a real filter
+    form with its own inputs, and a form cannot nest inside another.
+
+    The server answers "" when the vote was taken and a sentence when it was refused - banned from
+    the forum, too low a level, not enough karma - so an empty reply means reload to show the new
+    count, and anything else is a message for the voter. That is why VotePost stopped redirecting:
+    a redirect tells an XHR nothing it can act on.
+*/
+function ZkVote(url) {
+    var sent = ZkPost(url, {}, function (reply) {
+        if (reply) alert(reply);
+        else window.location.reload();
+    });
+    if (!sent) alert("Cannot vote: this page carries no anti-forgery token.");
+    return false;
+}
+
+if (typeof module !== "undefined" && module.exports) module.exports = { BuildHistoryUrl: BuildHistoryUrl, ZkPost: ZkPost, ZkPrompt: ZkPrompt, ZkVote: ZkVote };
 
 function SendLobbyCommand(link) {
     $.ajax({
@@ -206,6 +270,14 @@ function GlobalPageInit(root) {
     s.find(".js_confirm").click(function() {
         var answer = confirm("Do you really want to do it?");
         return answer;
+    });
+
+    // Same idea, with the question spelled out. PostLink's confirmMessage puts the text in an
+    // attribute rather than building an onclick="return confirm('...')" by string concatenation,
+    // which is what the links this replaced did - so a quote in an interpolated planet name can
+    // no longer end the JavaScript string early.
+    s.find("[data-confirm]").click(function() {
+        return confirm($(this).attr("data-confirm"));
     });
 
     s.find(".js_dialog").dialog(

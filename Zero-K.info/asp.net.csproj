@@ -70,6 +70,7 @@
     <Compile Include="AppCode\ForumPostIndexer.cs" />
     <Compile Include="AppCode\LadderCalculator.cs" />
     <Compile Include="AppCode\MemCache.cs" />
+    <Compile Include="AppCode\WritesOnGet.cs" />
     <Compile Include="AppCode\NullTempDataProvider.cs" />
     <Compile Include="AppCode\PlanetwarsEventCreator.cs" />
     <Compile Include="AppCode\MediaWikiRecentChanges.cs" />
@@ -147,6 +148,7 @@
     <Compile Include="AppCode\Global.cs" />
     <Compile Include="AppCode\GalaxyMapGeometry.cs" />
     <Compile Include="AppCode\LegacyCallReporter.cs" />
+    <Compile Include="AppCode\LegacyCallAudit.cs" />
     <Compile Include="AppCode\HtmlHelperExtensions.cs" />
     <Compile Include="AppCode\HttpCompat.cs" />
     <Compile Include="AppCode\HtmlCompat.cs" />

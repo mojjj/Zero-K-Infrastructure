@@ -548,6 +548,9 @@ namespace ZeroKWeb.Host
                 failures += await CheckMaps(client);
                 failures += await CheckSteamAndRealLogon();
                 failures += await CheckEngines();
+                failures += await CheckPlanetwarsActionSurface();
+                failures += await CheckClanActionSurface();
+                failures += await CheckFormPostsAreGuarded();
 
                 Console.WriteLine();
                 if (failures == 0)
@@ -605,8 +608,31 @@ namespace ZeroKWeb.Host
                 };
                 using (var client = new HttpClient(handler))
                 {
+                    // The login CSRF, closed. A link carrying somebody else's credentials used to
+                    // sign the visitor in as them; now the GET half refuses to look at them.
+                    var byLink = await client.GetAsync(Url + "/Home/Logon?login=" + Uri.EscapeDataString(name)
+                        + "&password=" + Uri.EscapeDataString(password) + "&zklogin=1");
+                    var byLinkBody = await byLink.Content.ReadAsStringAsync();
+                    failures += Check(byLinkBody.Contains("Sign in by submitting the login form"),
+                        "a GET carrying credentials does not sign anyone in (" + Summarize(byLink, byLinkBody) + ")");
+                    var afterLink = await (await client.GetAsync(Url + "/Harness/Whoami")).Content.ReadAsStringAsync();
+                    failures += Check(afterLink.Contains("not signed in"),
+                        "and left nobody signed in (" + afterLink.Trim() + ")");
+
+                    // POST alone is not the protection: a form on someone else's page can POST.
+                    var untokened = await client.PostAsync(Url + "/Home/Logon", new FormUrlEncodedContent(new[]
+                    {
+                        new KeyValuePair<string, string>("login", name),
+                        new KeyValuePair<string, string>("password", password),
+                        new KeyValuePair<string, string>("zklogin", "1"),
+                    }));
+                    failures += Check(untokened.StatusCode == System.Net.HttpStatusCode.BadRequest,
+                        "a POST without an anti-forgery token is refused (" + (int)untokened.StatusCode + ")");
+
+                    var token = await (await client.GetAsync(Url + "/Harness/Token")).Content.ReadAsStringAsync();
                     var signIn = await client.PostAsync(Url + "/Home/Logon", new FormUrlEncodedContent(new[]
                     {
+                        new KeyValuePair<string, string>("__RequestVerificationToken", token),
                         new KeyValuePair<string, string>("login", name),
                         new KeyValuePair<string, string>("password", password),
                         new KeyValuePair<string, string>("zklogin", "1"),
@@ -620,8 +646,14 @@ namespace ZeroKWeb.Host
 
                     // No zklogin: the Steam branch. A 302 to Steam, built by the port's own
                     // protocol code rather than DotNetOpenAuth.
+                    // A FRESH token. ASP.NET Core binds the anti-forgery token to the identity, so
+                    // the one fetched while anonymous stops validating the moment SignInCompat runs
+                    // - the first version of this check reused it and got a 400 that looked like a
+                    // broken Steam branch.
+                    var signedInToken = await (await client.GetAsync(Url + "/Harness/Token")).Content.ReadAsStringAsync();
                     var steam = await client.PostAsync(Url + "/Home/Logon", new FormUrlEncodedContent(new[]
                     {
+                        new KeyValuePair<string, string>("__RequestVerificationToken", signedInToken),
                         new KeyValuePair<string, string>("login", name),
                     }));
                     var location = steam.Headers.Location?.ToString() ?? "";
@@ -744,12 +776,717 @@ namespace ZeroKWeb.Host
         }
 
         /// <summary>
+        /// What a URL can reach on PlanetwarsController, and what it has to prove to get there.
+        ///
+        /// **Three of these assert a 404, which is the point.** `CreateLink` and
+        /// `GenerateGalaxyImage` were written as helpers - one caller each, nothing in any view or
+        /// script pointing at them, and a comment on CreateLink's caller saying the pair was never
+        /// to be entered from outside. All of that was true and none of it mattered, because they
+        /// were `public`, and under the {controller}/{action}/{id} route both stacks map, a public
+        /// method on a controller is an action. CreateLink checked only that two planets shared a
+        /// galaxy, so anyone logged in could link any two planets and change who can attack whom.
+        ///
+        /// A 404 is a good assertion here precisely because it does not depend on game state: the
+        /// action is gone from the routing table, so no galaxy, planet or structure has to exist
+        /// for the check to mean something.
+        ///
+        /// The last two need state, and they are the interesting pair. ActivateTargetedStructure
+        /// had no authorization check at all - Planet.cshtml drew its Activate link only when
+        /// CanSetStructureTarget said so, and a link the template declines to draw is not a check.
+        /// So a structure is seeded on an enemy faction's planet and a signed-in outsider asks for
+        /// it to be fired. Then the SAME structure is handed to that account and asked for again,
+        /// which must get past the gate - otherwise "refused" would prove nothing, since a check
+        /// that refuses everybody looks identical from outside.
+        /// </summary>
+        private static async Task<int> CheckPlanetwarsActionSurface()
+        {
+            Console.WriteLine();
+            Console.WriteLine("planetwars action surface:");
+            var failures = 0;
+
+            // No cookie at all. RunSetPlanetOwners carried no [Auth] of any kind while running a
+            // turn handler that writes planet ownership and inserts events.
+            using (var anonymous = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }))
+            {
+                var response = await anonymous.GetAsync(Url + "/Planetwars/RunSetPlanetOwners");
+                failures += Check(response.StatusCode == System.Net.HttpStatusCode.Redirect,
+                    "  RunSetPlanetOwners turns an anonymous request away (" + (int)response.StatusCode + ")");
+            }
+
+            failures += await AsPlanetwarsOutsider(async (client, seed) =>
+            {
+                var inner = 0;
+
+                var link = await client.GetAsync(Url + "/Planetwars/CreateLink?planetID="
+                    + seed.SourcePlanetID + "&structureTypeID=" + seed.StructureTypeID
+                    + "&targetID=" + seed.TargetPlanetID);
+                inner += Check(link.StatusCode == System.Net.HttpStatusCode.NotFound,
+                    "  CreateLink is not reachable by URL (" + (int)link.StatusCode + ")");
+
+                var galaxyImage = await client.GetAsync(Url + "/Planetwars/GenerateGalaxyImage?galaxyID=" + seed.GalaxyID);
+                inner += Check(galaxyImage.StatusCode == System.Net.HttpStatusCode.NotFound,
+                    "  GenerateGalaxyImage is not reachable by URL (" + (int)galaxyImage.StatusCode + ")");
+
+                // MatchMakerJoin was an Ajax.ActionLink, which is a GET: a crafted link signed the
+                // player up to a PlanetWars battle they had not chosen. It writes no rows - it
+                // calls the lobby server - so tools/check-get-writes.py cannot see it, and this is
+                // the only thing that does.
+                var join = Url + "/Planetwars/MatchMakerJoin?planetID=" + seed.SourcePlanetID + "&attackerFaction=HARNO";
+                var joinByLink = await client.GetAsync(join);
+                inner += Check(joinByLink.StatusCode == System.Net.HttpStatusCode.MethodNotAllowed,
+                    "  MatchMakerJoin is not reachable by GET (" + (int)joinByLink.StatusCode + ")");
+
+                var joinUntokened = await client.PostAsync(join, new FormUrlEncodedContent(
+                    new KeyValuePair<string, string>[0]));
+                inner += Check(joinUntokened.StatusCode == System.Net.HttpStatusCode.BadRequest,
+                    "  and a POST without an anti-forgery token is refused ("
+                    + (int)joinUntokened.StatusCode + ")");
+
+                var owners = await client.GetAsync(Url + "/Planetwars/RunSetPlanetOwners");
+                inner += Check(owners.StatusCode == System.Net.HttpStatusCode.Forbidden,
+                    "  RunSetPlanetOwners refuses a signed-in player by role (" + (int)owners.StatusCode + ")");
+
+                // The actions themselves, now that they are POST-only and token-checked.
+                //
+                // ConfiscateStructure is the one driven here because its authorization check is
+                // the first thing in the method and the seeded planet is not this account's, so a
+                // request that gets all the way through answers "Planet not yours" and writes
+                // nothing. That makes the accepted case safe to assert as an ACCEPTED case rather
+                // than merely a non-error.
+                var confiscate = Url + "/Planetwars/ConfiscateStructure?planetID="
+                    + seed.SourcePlanetID + "&structureTypeID=" + seed.StructureTypeID;
+
+                // The crafted link. This is what an <a href> left open: a GET the browser makes
+                // with the player's cookies because someone else's page asked it to.
+                var asLink = await client.GetAsync(confiscate);
+                inner += Check(asLink.StatusCode == System.Net.HttpStatusCode.MethodNotAllowed,
+                    "  a state-changing action is not reachable by GET (" + (int)asLink.StatusCode + ")");
+
+                // The crafted form. POST alone is not the protection - any page can POST.
+                var untokened = await client.PostAsync(confiscate, new FormUrlEncodedContent(
+                    new KeyValuePair<string, string>[0]));
+                inner += Check(untokened.StatusCode == System.Net.HttpStatusCode.BadRequest,
+                    "  and a POST without an anti-forgery token is refused (" + (int)untokened.StatusCode + ")");
+
+                // The site's own form. Without this the two checks above would pass just as well
+                // on an action that had stopped working altogether.
+                var token = await (await client.GetAsync(Url + "/Harness/Token")).Content.ReadAsStringAsync();
+                var tokened = await client.PostAsync(confiscate, new FormUrlEncodedContent(
+                    new[] { new KeyValuePair<string, string>("__RequestVerificationToken", token) }));
+                var tokenedBody = await tokened.Content.ReadAsStringAsync();
+                inner += Check(tokened.StatusCode == System.Net.HttpStatusCode.OK,
+                    "  while a POST that carries one is accepted (" + (int)tokened.StatusCode + ")");
+                inner += Check(tokenedBody.Contains("Planet not yours"),
+                    "  and reaches the action's own check (" + Summarize(tokened, tokenedBody) + ")");
+
+                // Not 400: the token was accepted and the action ran. The NullReferenceException
+                // logged just above this line is that, and it is expected. It cannot SUCCEED here -
+                // MatchMakerJoin calls Global.LobbyApi, and this harness has no lobby server, so
+                // it dies inside the action - but "reached the action" is the half that says the
+                // check is a guard rather than a wall. Asserting the two refusals alone would pass
+                // just as well on an action that had stopped existing.
+                var joinTokenTest = await (await client.GetAsync(Url + "/Harness/Token")).Content.ReadAsStringAsync();
+                var joinTokened = await Post(client, join, joinTokenTest);
+                inner += Check(joinTokened.StatusCode != System.Net.HttpStatusCode.BadRequest,
+                    "  while a POST that carries one gets past the token check ("
+                    + (int)joinTokened.StatusCode + ", no lobby server to finish the job)");
+
+                // The hole. An active structure, aimed, on a planet belonging to a faction this
+                // account is not in, owned by nobody it has any claim through.
+                var activate = Url + "/Planetwars/ActivateTargetedStructure?planetID="
+                    + seed.SourcePlanetID + "&structureTypeID=" + seed.StructureTypeID;
+                var refused = await Post(client, activate, token);
+                var refusedBody = await refused.Content.ReadAsStringAsync();
+                inner += Check(refusedBody.Contains("Cannot activate this structure"),
+                    "  an outsider cannot fire someone else's structure ("
+                    + Summarize(refused, refusedBody) + ")");
+
+                // The control. Same URL, same account - the structure is simply theirs now, and
+                // deactivated so that getting past the gate stops at the next guard instead of
+                // running a PlanetWars turn. "inactive" is the reply from AFTER the check, so it
+                // says the gate opened; without this, a check that refused everyone would pass.
+                using (var db = new ZkDataContext())
+                {
+                    var structure = db.PlanetStructures.Single(x => x.PlanetID == seed.SourcePlanetID
+                        && x.StructureTypeID == seed.StructureTypeID);
+                    structure.OwnerAccountID = seed.AccountID;
+                    structure.IsActive = false;
+                    db.SaveChanges();
+                }
+
+                var allowed = await Post(client, activate, token);
+                var allowedBody = await allowed.Content.ReadAsStringAsync();
+                inner += Check(!allowedBody.Contains("Cannot activate this structure"),
+                    "  and the owner of the same structure is not refused ("
+                    + Summarize(allowed, allowedBody) + ")");
+                inner += Check(allowedBody.Contains("is inactive"),
+                    "  reaching the guard that comes after the check");
+
+                return inner;
+            });
+
+            return failures;
+        }
+
+        /// <summary>A POST carrying the anti-forgery token, which is what the site's own forms send.</summary>
+        private static Task<HttpResponseMessage> Post(HttpClient client, string url, string token)
+            => client.PostAsync(url, new FormUrlEncodedContent(
+                new[] { new KeyValuePair<string, string>("__RequestVerificationToken", token) }));
+
+        /// <summary>
+        /// The clan actions, which are the same shape of hole in a different controller.
+        ///
+        /// Their authorization was never in question - KickPlayerFromClan checks clan rights or
+        /// moderator, and JoinClan checks CanJoin. They were simply GETs, so a link was enough to
+        /// make a clan leader expel someone, or to put a player in a clan and, with it, a faction.
+        ///
+        /// KickPlayerFromClan is the one driven here because its first check is "No such person",
+        /// so an accountID nobody has gives an accepted request that changes nothing. The negative
+        /// assertions need a positive one beside them or they would pass on an action that had
+        /// stopped working.
+        /// </summary>
+        private static async Task<int> CheckClanActionSurface()
+        {
+            Console.WriteLine();
+            Console.WriteLine("clan actions:");
+
+            return await AsModerator(async client =>
+            {
+                var failures = 0;
+
+                int unusedAccountID;
+                using (var db = new ZkDataContext()) unusedAccountID = db.Accounts.Max(a => a.AccountID) + 1000;
+                var kick = Url + "/Clans/KickPlayerFromClan?accountID=" + unusedAccountID;
+
+                var asLink = await client.GetAsync(kick);
+                failures += Check(asLink.StatusCode == System.Net.HttpStatusCode.MethodNotAllowed,
+                    "  KickPlayerFromClan is not reachable by GET (" + (int)asLink.StatusCode + ")");
+
+                var untokened = await client.PostAsync(kick, new FormUrlEncodedContent(
+                    new KeyValuePair<string, string>[0]));
+                failures += Check(untokened.StatusCode == System.Net.HttpStatusCode.BadRequest,
+                    "  and a POST without an anti-forgery token is refused (" + (int)untokened.StatusCode + ")");
+
+                var token = await (await client.GetAsync(Url + "/Harness/Token")).Content.ReadAsStringAsync();
+                var tokened = await Post(client, kick, token);
+                var tokenedBody = await tokened.Content.ReadAsStringAsync();
+                failures += Check(tokened.StatusCode == System.Net.HttpStatusCode.OK,
+                    "  while a POST that carries one is accepted (" + (int)tokened.StatusCode + ")");
+                failures += Check(tokenedBody.Contains("No such person"),
+                    "  and reaches the action's own check (" + Summarize(tokened, tokenedBody) + ")");
+
+                // LeaveClan takes no parameters at all, which is what made it the easiest of the
+                // three to fire from someone else's page: a bare href was the whole attack.
+                var leave = await client.GetAsync(Url + "/Clans/LeaveClan");
+                failures += Check(leave.StatusCode == System.Net.HttpStatusCode.MethodNotAllowed,
+                    "  LeaveClan is not reachable by GET (" + (int)leave.StatusCode + ")");
+
+                // JoinClan changes the player's FACTION along with their clan, which is why it is
+                // asserted rather than left to the two above.
+                var join = await client.GetAsync(Url + "/Clans/JoinClan?id=1");
+                failures += Check(join.StatusCode == System.Net.HttpStatusCode.MethodNotAllowed,
+                    "  JoinClan is not reachable by GET (" + (int)join.StatusCode + ")");
+
+                return failures;
+            });
+        }
+
+        /// <summary>
+        /// The forms that were not links: a POST with no token on either end.
+        ///
+        /// Writing tools/check-antiforgery.py turned up 23 of these across the site, and
+        /// ChangePassword is the one worth an end-to-end assertion - a page that can silently
+        /// change someone's password when they visit it is the worst thing on the list.
+        ///
+        /// The accepted case sends the RIGHT old password with two new ones that disagree, so it
+        /// reaches the action's own validation and returns before touching the account. Sending a
+        /// wrong old password would have worked too, and would have called LobbyApi.LogIpFailure
+        /// on the way - which has no server here.
+        /// </summary>
+        private static async Task<int> CheckFormPostsAreGuarded()
+        {
+            Console.WriteLine();
+            Console.WriteLine("form posts:");
+
+            return await AsModerator(async client =>
+            {
+                var failures = 0;
+                var url = Url + "/Users/ChangePassword";
+
+                // The link-shaped half. MarkAllAsRead was an ActionLink: a GET that wrote
+                // ForumLastRead rows for every category the visitor could see. It is the one
+                // driven here because it needs no arguments and its write is idempotent, so the
+                // accepted case can run for real instead of stopping at a guard.
+                var markRead = Url + "/Forum/MarkAllAsRead";
+                var markReadByLink = await client.GetAsync(markRead);
+                failures += Check(markReadByLink.StatusCode == System.Net.HttpStatusCode.MethodNotAllowed,
+                    "  MarkAllAsRead is not reachable by GET (" + (int)markReadByLink.StatusCode + ")");
+
+                var asLink = await client.GetAsync(url);
+                failures += Check(asLink.StatusCode == System.Net.HttpStatusCode.MethodNotAllowed,
+                    "  ChangePassword is not reachable by GET (" + (int)asLink.StatusCode + ")");
+
+                var untokened = await client.PostAsync(url, new FormUrlEncodedContent(new[]
+                {
+                    new KeyValuePair<string, string>("oldPassword", ModeratorPassword),
+                    new KeyValuePair<string, string>("newPassword", "harness-new-password"),
+                    new KeyValuePair<string, string>("newPassword2", "harness-new-password"),
+                }));
+                failures += Check(untokened.StatusCode == System.Net.HttpStatusCode.BadRequest,
+                    "  and a POST without an anti-forgery token is refused (" + (int)untokened.StatusCode + ")");
+
+                var token = await (await client.GetAsync(Url + "/Harness/Token")).Content.ReadAsStringAsync();
+                var tokened = await client.PostAsync(url, new FormUrlEncodedContent(new[]
+                {
+                    new KeyValuePair<string, string>("__RequestVerificationToken", token),
+                    new KeyValuePair<string, string>("oldPassword", ModeratorPassword),
+                    new KeyValuePair<string, string>("newPassword", "one"),
+                    new KeyValuePair<string, string>("newPassword2", "another"),
+                }));
+                var body = await tokened.Content.ReadAsStringAsync();
+                failures += Check(tokened.StatusCode == System.Net.HttpStatusCode.OK,
+                    "  while a POST that carries one is accepted (" + (int)tokened.StatusCode + ")");
+                failures += Check(body.Contains("New passwords do not match"),
+                    "  and reaches the action's own check (" + Summarize(tokened, body) + ")");
+
+                // Maps/Rate, which the stars called with $.get - so a crafted link set somebody
+                // else's rating of a map. This one can be driven all the way through: the fixture
+                // has Resources, and the row it writes is visible afterwards.
+                int resourceID, accountID;
+                int? ratingSum, ratingCount;
+                using (var db = new ZkDataContext())
+                {
+                    var resource = db.Resources.OrderBy(r => r.ResourceID).First();
+                    resourceID = resource.ResourceID;
+                    ratingSum = resource.MapRatingSum;
+                    ratingCount = resource.MapRatingCount;
+                    accountID = db.Accounts.OrderBy(a => a.AccountID).First().AccountID;
+                }
+                var rate = Url + "/Maps/Rate?id=" + resourceID + "&rating=4";
+
+                var rateByLink = await client.GetAsync(rate);
+                failures += Check(rateByLink.StatusCode == System.Net.HttpStatusCode.MethodNotAllowed,
+                    "  Maps/Rate is not reachable by GET (" + (int)rateByLink.StatusCode + ")");
+
+                var rateUntokened = await client.PostAsync(rate, new FormUrlEncodedContent(
+                    new KeyValuePair<string, string>[0]));
+                failures += Check(rateUntokened.StatusCode == System.Net.HttpStatusCode.BadRequest,
+                    "  and a POST without an anti-forgery token is refused ("
+                    + (int)rateUntokened.StatusCode + ")");
+
+                var rated = await Post(client, rate, token);
+                failures += Check(rated.StatusCode == System.Net.HttpStatusCode.OK,
+                    "  while a POST that carries one is accepted (" + (int)rated.StatusCode + ")");
+                try
+                {
+                    using (var db = new ZkDataContext())
+                    {
+                        var stored = db.MapRatings.SingleOrDefault(
+                            x => x.ResourceID == resourceID && x.AccountID == accountID);
+                        failures += Check(stored != null && stored.Rating == 4,
+                            "  and the rating really was written (" + (stored == null ? "no row" : stored.Rating.ToString()) + ")");
+                    }
+                }
+                finally
+                {
+                    using (var db = new ZkDataContext())
+                    {
+                        db.MapRatings.RemoveRange(db.MapRatings.Where(
+                            x => x.ResourceID == resourceID && x.AccountID == accountID));
+                        var resource = db.Resources.Single(r => r.ResourceID == resourceID);
+                        resource.MapRatingSum = ratingSum;
+                        resource.MapRatingCount = ratingCount;
+                        db.SaveChanges();
+                    }
+                }
+
+                // Poll/NominateRole, which was a link whose onclick pasted a prompt() answer onto
+                // its own href - so a crafted link started a poll in the visitor's name.
+                //
+                // Driven to a definite answer rather than to success: a RoleType is seeded so the
+                // lookup finds one, and the account's Level is dropped below MinLevelForForumVote
+                // so the action stops at its own message instead of creating a poll.
+                int roleTypeID;
+                int originalLevel;
+                using (var db = new ZkDataContext())
+                {
+                    var roleType = new RoleType { Name = "Harness Role", Description = "for the harness", IsVoteable = true };
+                    db.RoleTypes.Add(roleType);
+                    var account = db.Accounts.Single(a => a.AccountID == accountID);
+                    originalLevel = account.Level;
+                    account.Level = 0;
+                    db.SaveChanges();
+                    roleTypeID = roleType.RoleTypeID;
+                }
+                try
+                {
+                    var nominate = Url + "/Poll/NominateRole?roleTypeID=" + roleTypeID;
+
+                    var nominateByLink = await client.GetAsync(nominate);
+                    failures += Check(nominateByLink.StatusCode == System.Net.HttpStatusCode.MethodNotAllowed,
+                        "  NominateRole is not reachable by GET (" + (int)nominateByLink.StatusCode + ")");
+
+                    var nominateUntokened = await client.PostAsync(nominate, new FormUrlEncodedContent(
+                        new[] { new KeyValuePair<string, string>("text", "vote me") }));
+                    failures += Check(nominateUntokened.StatusCode == System.Net.HttpStatusCode.BadRequest,
+                        "  and a POST without an anti-forgery token is refused ("
+                        + (int)nominateUntokened.StatusCode + ")");
+
+                    var nominated = await client.PostAsync(nominate, new FormUrlEncodedContent(new[]
+                    {
+                        new KeyValuePair<string, string>("__RequestVerificationToken", token),
+                        new KeyValuePair<string, string>("text", "vote me"),
+                    }));
+                    var nominatedBody = await nominated.Content.ReadAsStringAsync();
+                    failures += Check(nominatedBody.Contains("You need to be level"),
+                        "  while a POST that carries one reaches the action's own check ("
+                        + Summarize(nominated, nominatedBody) + ")");
+                }
+                finally
+                {
+                    using (var db = new ZkDataContext())
+                    {
+                        db.Polls.RemoveRange(db.Polls.Where(x => x.RoleTypeID == roleTypeID));
+                        db.SaveChanges();
+                        db.RoleTypes.RemoveRange(db.RoleTypes.Where(x => x.RoleTypeID == roleTypeID));
+                        db.Accounts.Single(a => a.AccountID == accountID).Level = originalLevel;
+                        db.SaveChanges();
+                    }
+                }
+
+                // Forum/VotePost. The +N / -N controls were <a href>, so a crafted link voted on
+                // the visitor's behalf.
+                //
+                // Driven all the way through, because this PR changed what the action RETURNS -
+                // it used to redirect, and now answers "" so ZkVote can tell a taken vote from a
+                // refusal. If that contract broke, jQuery would follow a redirect and hand the JS
+                // a whole HTML page, which it would show the voter in an alert box. Asserting the
+                // 405 and the 400 alone would not notice.
+                int threadID, postID, authorID;
+                int authorUpvotes;
+                int? voterVotesAvailable;
+                using (var db = new ZkDataContext())
+                {
+                    var category = db.ForumCategories.OrderBy(c => c.ForumCategoryID).First();
+                    var author = db.Accounts.Where(a => a.AccountID != accountID).OrderBy(a => a.AccountID).First();
+                    authorID = author.AccountID;
+
+                    // A vote is not only a row: it moves the author's karma and spends one of the
+                    // voter's votes. Both are put back below, or the fixture drifts a little on
+                    // every run of this harness.
+                    authorUpvotes = author.ForumTotalUpvotes;
+                    voterVotesAvailable = db.Accounts.Single(a => a.AccountID == accountID).VotesAvailable;
+                    var thread = new ForumThread
+                    {
+                        Title = "Harness thread",
+                        ForumCategoryID = category.ForumCategoryID,
+                        CreatedAccountID = authorID,
+                        Created = DateTime.UtcNow,
+                        LastPost = DateTime.UtcNow,
+                        PostCount = 1,
+                    };
+                    db.ForumThreads.Add(thread);
+                    db.SaveChanges();
+                    threadID = thread.ForumThreadID;
+
+                    var post = new ForumPost
+                    {
+                        ForumThreadID = threadID,
+                        AuthorAccountID = authorID,
+                        Text = "harness post",
+                        Created = DateTime.UtcNow,
+                    };
+                    db.ForumPosts.Add(post);
+                    db.SaveChanges();
+                    postID = post.ForumPostID;
+                }
+                try
+                {
+                    var vote = Url + "/Forum/VotePost?forumPostID=" + postID + "&delta=1";
+
+                    var voteByLink = await client.GetAsync(vote);
+                    failures += Check(voteByLink.StatusCode == System.Net.HttpStatusCode.MethodNotAllowed,
+                        "  VotePost is not reachable by GET (" + (int)voteByLink.StatusCode + ")");
+
+                    var voteUntokened = await client.PostAsync(vote, new FormUrlEncodedContent(
+                        new KeyValuePair<string, string>[0]));
+                    failures += Check(voteUntokened.StatusCode == System.Net.HttpStatusCode.BadRequest,
+                        "  and a POST without an anti-forgery token is refused ("
+                        + (int)voteUntokened.StatusCode + ")");
+
+                    var voted = await Post(client, vote, token);
+                    var votedBody = await voted.Content.ReadAsStringAsync();
+                    failures += Check(voted.StatusCode == System.Net.HttpStatusCode.OK && votedBody == "",
+                        "  while a POST that carries one answers empty, which is ZkVote's \"it worked\" ("
+                        + (int)voted.StatusCode + ", " + votedBody.Length + " bytes)");
+
+                    using (var db = new ZkDataContext())
+                        failures += Check(db.ForumPosts.Single(x => x.ForumPostID == postID).Upvotes == 1,
+                            "  and the vote really was counted");
+                }
+                finally
+                {
+                    using (var db = new ZkDataContext())
+                    {
+                        db.AccountForumVotes.RemoveRange(db.AccountForumVotes.Where(x => x.ForumPostID == postID));
+                        db.SaveChanges();
+                        db.ForumPosts.RemoveRange(db.ForumPosts.Where(x => x.ForumThreadID == threadID));
+                        db.SaveChanges();
+                        db.ForumLastReads.RemoveRange(db.ForumLastReads.Where(x => x.ForumCategoryID == null));
+                        db.ForumThreads.RemoveRange(db.ForumThreads.Where(x => x.ForumThreadID == threadID));
+                        db.Accounts.Single(a => a.AccountID == authorID).ForumTotalUpvotes = authorUpvotes;
+                        db.Accounts.Single(a => a.AccountID == accountID).VotesAvailable = voterVotesAvailable;
+                        db.SaveChanges();
+                    }
+                }
+
+                // PlanetwarsAdmin. Its Index was the page AND its form handler, branching on
+                // which submit button had a value - so a link could switch PlanetWars off or purge
+                // a galaxy. The three writes are their own POST actions now.
+                foreach (var write in new[] { "SetMode", "SetFutureMode", "Purge", "ResetRatings" })
+                {
+                    var byLink = await client.GetAsync(Url + "/PlanetwarsAdmin/" + write);
+                    failures += Check(byLink.StatusCode == System.Net.HttpStatusCode.MethodNotAllowed,
+                        "  PlanetwarsAdmin/" + write + " is not reachable by GET (" + (int)byLink.StatusCode + ")");
+                }
+
+                var futureMode = Url + "/PlanetwarsAdmin/SetFutureMode";
+                var futureUntokened = await client.PostAsync(futureMode, new FormUrlEncodedContent(
+                    new KeyValuePair<string, string>[0]));
+                failures += Check(futureUntokened.StatusCode == System.Net.HttpStatusCode.BadRequest,
+                    "  and a POST without an anti-forgery token is refused (" + (int)futureUntokened.StatusCode + ")");
+
+                // SetFutureMode is the one driven here because it writes two MiscVars and nothing
+                // else; Purge is on the same page and deletes a galaxy's worth of rows.
+                var nextMode = MiscVar.PlanetWarsNextMode;
+                var nextModeTime = MiscVar.PlanetWarsNextModeTime;
+                try
+                {
+                    var future = await Post(client, futureMode, token);
+                    failures += Check(future.StatusCode == System.Net.HttpStatusCode.OK,
+                        "  while a POST that carries one is accepted (" + (int)future.StatusCode + ")");
+                }
+                finally
+                {
+                    MiscVar.PlanetWarsNextMode = nextMode;
+                    MiscVar.PlanetWarsNextModeTime = nextModeTime;
+                }
+
+                // The page itself, and the second bug the split fixed: Html.PostLink renders a
+                // <form>, and all of them sat inside the one big form. A form cannot nest inside
+                // another, so the browser dropped them and their buttons submitted to Index.
+                var adminPage = await client.GetAsync(Url + "/PlanetwarsAdmin");
+                var adminHtml = await adminPage.Content.ReadAsStringAsync();
+                failures += Check(adminPage.StatusCode == System.Net.HttpStatusCode.OK,
+                    "  the admin page is served (" + (int)adminPage.StatusCode + ")");
+                failures += Check(adminHtml.Contains("SetMode") && adminHtml.Contains("Purge"),
+                    "  with a form per button rather than one form and three named submits");
+                failures += Check(NoNestedForms(adminHtml),
+                    "  and no form inside another, so the PostLink buttons survive");
+
+                // My/CommanderProfile, the last of them. Commanders.cshtml rendered itself by
+                // calling this action through Html.RenderAction - the same method that deletes
+                // commanders and saves modules - so the write ran on every page load and a link
+                // reached it. The read is its own action now, which is what the view calls.
+                var profile = Url + "/My/CommanderProfile?profileNumber=1";
+
+                var profileByLink = await client.GetAsync(profile);
+                failures += Check(profileByLink.StatusCode == System.Net.HttpStatusCode.MethodNotAllowed,
+                    "  My/CommanderProfile is not reachable by GET (" + (int)profileByLink.StatusCode + ")");
+
+                var profileUntokened = await client.PostAsync(profile, new FormUrlEncodedContent(
+                    new KeyValuePair<string, string>[0]));
+                failures += Check(profileUntokened.StatusCode == System.Net.HttpStatusCode.BadRequest,
+                    "  and a POST without an anti-forgery token is refused ("
+                    + (int)profileUntokened.StatusCode + ")");
+
+                var profilePosted = await Post(client, profile, token);
+                failures += Check(profilePosted.StatusCode == System.Net.HttpStatusCode.OK,
+                    "  while a POST that carries one is accepted (" + (int)profilePosted.StatusCode + ")");
+
+                // The read half, which is what the page renders through. Without it the split
+                // would have taken the page's own markup away with the hole.
+                var profileRead = await client.GetAsync(Url + "/My/CommanderProfileView?profileNumber=1");
+                failures += Check(profileRead.StatusCode == System.Net.HttpStatusCode.OK,
+                    "  and the render-only half still answers a GET (" + (int)profileRead.StatusCode + ")");
+
+                using (var db = new ZkDataContext())
+                    failures += Check(!db.Commanders.Any(x => x.AccountID == accountID),
+                        "  with no commander left behind by either");
+
+                var markReadPosted = await Post(client, markRead, token);
+                failures += Check(markReadPosted.StatusCode == System.Net.HttpStatusCode.Redirect,
+                    "  while MarkAllAsRead still works when posted with one ("
+                    + (int)markReadPosted.StatusCode + ")");
+
+                return failures;
+            });
+        }
+
+        /// <summary>
+        /// True when no &lt;form&gt; opens while another is still open.
+        ///
+        /// The HTML parser does not nest forms: it drops the inner start tag and leaves its
+        /// children behind, so the inner buttons quietly become the outer form's. Nothing about
+        /// that shows up as an error - the page renders, the button is there, and it posts to the
+        /// wrong action.
+        /// </summary>
+        private static bool NoNestedForms(string html)
+        {
+            var depth = 0;
+            foreach (System.Text.RegularExpressions.Match token in
+                     System.Text.RegularExpressions.Regex.Matches(html, "<form\\b|</form>",
+                         System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+            {
+                if (token.Value.StartsWith("</")) depth--;
+                else if (++depth > 1) return false;
+            }
+            return depth == 0;
+        }
+
+        private static string Summarize(HttpResponseMessage response, string body)
+        {
+            var text = body.Replace("\r", " ").Replace("\n", " ").Trim();
+            if (text.Length > 60) text = text.Substring(0, 60) + "...";
+            return text.Length > 0 ? text : (int)response.StatusCode + " " + response.Headers.Location;
+        }
+
+        /// <summary>A galaxy the signed-in account has nothing to do with.</summary>
+        private sealed class PlanetwarsSeed
+        {
+            public int AccountID;
+            public int GalaxyID;
+            public int SourcePlanetID;
+            public int TargetPlanetID;
+            public int StructureTypeID;
+        }
+
+        /// <summary>
+        /// Signs in as an ordinary player, in a faction, and builds a two-planet galaxy belonging
+        /// to a different faction with an armed structure on it. Everything is removed afterwards.
+        ///
+        /// The account needs a faction because CanSetStructureTarget's first line refuses anyone
+        /// without one. A factionless account would be turned away for a reason that has nothing to
+        /// do with ownership, and the check would pass while the hole was wide open.
+        /// </summary>
+        private static async Task<int> AsPlanetwarsOutsider(Func<HttpClient, PlanetwarsSeed, Task<int>> body)
+        {
+            const string password = "harness-planetwars-password";
+            string name;
+            string originalHash;
+            AdminLevel originalAdminLevel;
+            int? originalFactionID;
+            var seed = new PlanetwarsSeed();
+            int ourFactionID, theirFactionID;
+
+            using (var db = new ZkDataContext())
+            {
+                var account = db.Accounts.OrderBy(a => a.AccountID).First();
+                name = account.Name;
+                seed.AccountID = account.AccountID;
+                originalHash = account.PasswordBcrypt;
+                originalAdminLevel = account.AdminLevel;
+                originalFactionID = account.FactionID;
+                account.AdminLevel = AdminLevel.None;
+                account.SetPasswordPlain(password);
+
+                var ours = new Faction { Name = "Harness Ours", Shortcut = "HARNO", Color = "#101010" };
+                var theirs = new Faction { Name = "Harness Theirs", Shortcut = "HARNT", Color = "#202020" };
+                db.Factions.Add(ours);
+                db.Factions.Add(theirs);
+                db.SaveChanges();
+                ourFactionID = ours.FactionID;
+                theirFactionID = theirs.FactionID;
+
+                account.FactionID = ourFactionID;
+
+                // IsDefault stays false: Planetwars/Index does Single(x => x.IsDefault), and a
+                // second default galaxy would break an unrelated page for as long as this runs.
+                var galaxy = new Galaxy { ImageName = "harness.jpg", Width = 100, Height = 100, Turn = 1 };
+                db.Galaxies.Add(galaxy);
+                db.SaveChanges();
+                seed.GalaxyID = galaxy.GalaxyID;
+
+                var source = new Planet { Name = "Harness Source", GalaxyID = galaxy.GalaxyID, X = 0.25, Y = 0.25, TeamSize = 2, OwnerFactionID = theirFactionID };
+                var target = new Planet { Name = "Harness Target", GalaxyID = galaxy.GalaxyID, X = 0.75, Y = 0.75, TeamSize = 2, OwnerFactionID = theirFactionID };
+                db.Planets.Add(source);
+                db.Planets.Add(target);
+
+                // Every Effect* left null, so firing this does nothing to the database even if a
+                // regression lets the request through.
+                var structureType = new StructureType { Name = "Harness Emitter", IsSingleUse = false };
+                db.StructureTypes.Add(structureType);
+                db.SaveChanges();
+
+                seed.SourcePlanetID = source.PlanetID;
+                seed.TargetPlanetID = target.PlanetID;
+                seed.StructureTypeID = structureType.StructureTypeID;
+
+                db.PlanetStructures.Add(new PlanetStructure
+                {
+                    PlanetID = source.PlanetID,
+                    StructureTypeID = structureType.StructureTypeID,
+                    IsActive = true,
+                    TargetPlanetID = target.PlanetID,
+                });
+                db.SaveChanges();
+            }
+
+            try
+            {
+                var handler = new HttpClientHandler
+                {
+                    UseCookies = true,
+                    CookieContainer = new System.Net.CookieContainer(),
+                    AllowAutoRedirect = false
+                };
+                using (var client = new HttpClient(handler))
+                {
+                    await client.PostAsync(Url + "/Harness/Login", new FormUrlEncodedContent(
+                        new[] { new KeyValuePair<string, string>("login", name),
+                                new KeyValuePair<string, string>("password", password) }));
+                    return await body(client, seed);
+                }
+            }
+            finally
+            {
+                using (var db = new ZkDataContext())
+                {
+                    var account = db.Accounts.Single(a => a.AccountID == seed.AccountID);
+                    account.PasswordBcrypt = originalHash;
+                    account.AdminLevel = originalAdminLevel;
+                    account.FactionID = originalFactionID;
+                    db.SaveChanges();
+
+                    // Children first: the structure points at both planets, and a planet points at
+                    // the galaxy. Events are swept because a regression that lets the request
+                    // through inserts one, and leaving it behind would make the next run's
+                    // deletions fail on a foreign key instead of reporting the real failure.
+                    db.PlanetStructures.RemoveRange(db.PlanetStructures.Where(x => x.PlanetID == seed.SourcePlanetID));
+                    db.SaveChanges();
+                    db.Events.RemoveRange(db.Events.Where(e => e.Planets.Any(p => p.GalaxyID == seed.GalaxyID)));
+                    db.Links.RemoveRange(db.Links.Where(x => x.GalaxyID == seed.GalaxyID));
+                    db.SaveChanges();
+                    db.Planets.RemoveRange(db.Planets.Where(x => x.GalaxyID == seed.GalaxyID));
+                    db.StructureTypes.RemoveRange(db.StructureTypes.Where(x => x.StructureTypeID == seed.StructureTypeID));
+                    db.SaveChanges();
+                    db.Galaxies.RemoveRange(db.Galaxies.Where(x => x.GalaxyID == seed.GalaxyID));
+                    db.Factions.RemoveRange(db.Factions.Where(x => x.FactionID == ourFactionID || x.FactionID == theirFactionID));
+                    db.SaveChanges();
+                }
+            }
+        }
+
+        /// <summary>
         /// Runs a block signed in as a moderator, and puts the account back afterwards.
         /// Same arrangement as CheckSignIn, and for the same reason: the check owns the role.
         /// </summary>
+        /// <summary>The password AsModerator sets, named so a check inside it can send it back.</summary>
+        private const string ModeratorPassword = "harness-moderator-password";
+
         private static async Task<int> AsModerator(Func<HttpClient, Task<int>> body)
         {
-            const string password = "harness-moderator-password";
+            const string password = ModeratorPassword;
             string name;
             string originalHash;
             AdminLevel originalAdminLevel;

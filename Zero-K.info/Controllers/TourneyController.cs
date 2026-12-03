@@ -32,6 +32,8 @@ namespace ZeroKWeb.Controllers
             return View("TourneyIndex", new TourneyModel() { Battles = tourneyBattles });
         }
 
+        [HttpPost]
+        [ValidateAntiForgeryToken]
         public ActionResult JoinBattle(string battleHost)
         {
             if (!Global.IsTourneyController) return DenyAccess();
@@ -39,6 +41,8 @@ namespace ZeroKWeb.Controllers
             return RedirectToAction("Index");
         }
 
+        [HttpPost]
+        [ValidateAntiForgeryToken]
         public ActionResult RemoveBattle(int battleid)
         {
             if (!Global.IsTourneyController) return DenyAccess();
@@ -46,6 +50,8 @@ namespace ZeroKWeb.Controllers
             return RedirectToAction("Index");
         }
 
+        [HttpPost]
+        [ValidateAntiForgeryToken]
         public ActionResult RemoveMultipleBattles(double gameThreshold)
         {
             if (!Global.IsTourneyController) return DenyAccess();
@@ -82,6 +88,8 @@ namespace ZeroKWeb.Controllers
             return RedirectToAction("Index");
         }
 
+        [HttpPost]
+        [ValidateAntiForgeryToken]
         public ActionResult ForceJoinMultiple()
         {
             if (!Global.IsTourneyController) return DenyAccess();
@@ -107,6 +115,8 @@ namespace ZeroKWeb.Controllers
             return RedirectToAction("Index");
         }
 
+        [HttpPost]
+        [ValidateAntiForgeryToken]
         public ActionResult AddBattle(TourneyModel model)
         {
             if (!Global.IsTourneyController) return DenyAccess();
@@ -139,6 +149,8 @@ namespace ZeroKWeb.Controllers
             return RedirectToAction("Index");
         }
 
+        [HttpPost]
+        [ValidateAntiForgeryToken]
         public ActionResult AddMultipleBattles(string battleList, string modoptStringMult)
         {
             if (!Global.IsTourneyController) return DenyAccess();

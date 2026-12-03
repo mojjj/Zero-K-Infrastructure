@@ -298,6 +298,14 @@ namespace ZeroKWeb.Controllers
                 // update title
                 if (thread != null && !string.IsNullOrEmpty(title))
                 {
+                    // The same rule the new-thread branch below applies. It was missing here, so a
+                    // key that creation refuses - anything outside letters, digits, underscore and
+                    // brackets - could be set by editing instead, and the site would then build
+                    // /Wiki/<that> links from it. Account.IsValidLobbyName is what makes the wiki
+                    // route's segment safe; see Tests.Portable/WikiKeyRouteSafetyTests.cs.
+                    if (!string.IsNullOrEmpty(wikiKey) && !Account.IsValidLobbyName(wikiKey))
+                        return Content("You need to set a valid wiki key");
+
                     currentTitle = thread.Title;
                     thread.Title = title;
                     thread.WikiKey = wikiKey;
@@ -500,6 +508,7 @@ namespace ZeroKWeb.Controllers
         /// <param name="lastSeen">UNUSED</param>
         /// <param name="postID">A specific <see cref="ForumPost" /> ID to go to</param>
         /// <returns></returns>
+        [WritesOnGetByDesign("reading a thread is what marks it read")]
         public ActionResult Thread(int? id, int? postID) {
             if (id == null) {
               if (postID == null)
@@ -558,6 +567,8 @@ namespace ZeroKWeb.Controllers
         /// <param name="delta">+1 or -1</param>
         /// <returns></returns>
         [Auth]
+        [HttpPost]
+        [ValidateAntiForgeryToken]
         public ActionResult VotePost(int forumPostID, int delta) {
             var db = new ZkDataContext();
             var myAcc = Global.Account;
@@ -612,13 +623,18 @@ namespace ZeroKWeb.Controllers
 
             db.SaveChanges();
 
-            return RedirectToAction("Thread", new { id = post.ForumThreadID, postID = forumPostID });
+            // Empty, not a redirect. ZkVote posts this by XHR and reads the reply: "" means the
+            // vote was taken and the page should be redrawn, anything else is a refusal to show
+            // the voter. A redirect tells an XHR nothing it can act on.
+            return Content("");
         }
 
         /// <summary>
         ///     Removes an existing vote on a post
         /// </summary>
         [Auth]
+        [HttpPost]
+        [ValidateAntiForgeryToken]
         public ActionResult CancelVotePost(int forumPostID) {
             var db = new ZkDataContext();
             var existingVote = db.AccountForumVotes.SingleOrDefault(x => x.ForumPostID == forumPostID && x.AccountID == Global.AccountID);
@@ -642,7 +658,10 @@ namespace ZeroKWeb.Controllers
 
             db.SaveChanges();
 
-            return RedirectToAction("Thread", new { id = post.ForumThreadID, postID = forumPostID });
+            // Empty, not a redirect. ZkVote posts this by XHR and reads the reply: "" means the
+            // vote was taken and the page should be redrawn, anything else is a refusal to show
+            // the voter. A redirect tells an XHR nothing it can act on.
+            return Content("");
         }
 
         public static int GetPostPage(ForumPost post) {
@@ -689,6 +708,8 @@ namespace ZeroKWeb.Controllers
         ///     subforums; a thread is read if its last post is older than this date
         /// </remarks>
         [Auth]
+        [HttpPost]
+        [ValidateAntiForgeryToken]
         public ActionResult MarkAllAsRead(int? categoryID) {
             var db = new ZkDataContext();
             if (categoryID != null)

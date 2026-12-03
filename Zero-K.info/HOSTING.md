@@ -188,10 +188,33 @@ risk a typo in each one; it is cosmetic debt and is left alone deliberately.
     FROM Missions GROUP BY MissionEditorVersion ORDER BY 3 DESC;
   ```
 
-  When the first query comes back empty for a while, `MissionService.svc`,
-  `MissionService.svc.cs`'s `MissionService` class and `IMissionService`'s WCF attributes can
-  go in one commit - the operations live in `MissionServiceLogic`, which the JSON endpoint
-  uses and which stays.
+  **Do not read an empty result as "nobody calls it".** That query returns nothing just as
+  readily when the deployed build has no instrumentation in it, or the trace listener is not
+  attached, or the site has not been restarted since the change - and those lead to the
+  opposite decision. Deleting the endpoint on that reading breaks publishing for every mission
+  editor that has not updated, and the log looks identical either way.
+
+  So a build that carries the reporting says so when it starts, and there is a command that
+  refuses to conclude without it:
+
+      ZK_CONNECTION_STRING=... dotnet run --project ZkData.Core -- legacy-callers [--days=N]
+
+  Three answers, and only the middle one is permission to delete anything:
+
+      MissionService.svc: CANNOT TELL. No "legacy WCF watch active" in the last 14 days, so
+      nothing says an instrumented build was running. Silence here is not evidence - deploy
+      and wait.
+
+      ContentService.svc: no calls since 2026-09-17 07:48 UTC, when a watched build last
+      started. That is the evidence the retirement needs.
+
+      MissionService.svc: STILL CALLED - 2 report line(s), most recently 2026-09-26 07:48 UTC.
+      Mission editor versions seen: 1.2.3, 1.4.0.
+
+  It reports the two endpoints separately, because they are retired separately. When it says
+  "no calls since" for `MissionService.svc`, that file, `MissionService.svc.cs`'s
+  `MissionService` class and `IMissionService`'s WCF attributes can go in one commit - the
+  operations live in `MissionServiceLogic`, which the JSON endpoint uses and which stays.
 
   This is the difference between this endpoint and `ContentService.svc`: that one serves
   clients the repository cannot see, so it needs production access logs; this one reports
@@ -340,6 +363,108 @@ What is still blocked, in the order it has to be unblocked:
    and trips a `System.IO.Compression` facade version conflict under mono 6.12 - and that
    script has been running as a Linux compile check of the website in `test_database.yml`
    for some time. The note simply outlived the work.
+
+## Engine upload: the attributes now apply (2026-09-26)
+
+`EnginesController.UploadEngine` carried `[Auth(Role = SuperAdmin)]`, `[HttpPost]` and
+`[ValidateAntiForgeryToken]` on a **private** method that `Index` called. MVC only runs filters
+for actions it invokes, so all three were inert: the effective policy was the class-level
+`[Auth(Moderator)]`, any verb, no token. The form made it worse by having no `method="post"` -
+it submitted as GET, with `@Html.AntiForgeryToken()` sitting unread in the query string.
+
+It is a real action now, so the filters apply. **The role is deliberately left at Moderator**
+rather than raised to the SuperAdmin the old attribute named: whoever uploads engines today keeps
+doing so, and what changes is that a link can no longer make a moderator's browser do it.
+
+Checked against the running port, signed in as a moderator:
+
+    GET  /Engines/UploadEngine -> 405
+    POST without a token       -> 400
+    GET  /Engines              -> 200
+
+`uploadName` is also rejected when it contains a path separator or `..`, because it becomes both
+a directory and a file name. Rejected rather than stripped - an engine name is a version like
+`104.0.1-287-gf7b0fcc`, so a separator in it is a mistake or an attempt, and quietly rewriting it
+would put the engine somewhere nobody asked for.
+
+**Not done:** the upload still downloads a caller-supplied URL and runs `7za.exe` over it. That is
+unchanged behaviour and a moderator-level capability by design; narrowing it further is a separate
+decision.
+
+## Secrets
+
+`Shared/PlasmaShared/SECRETS.md` covers how secrets are handled here - `MiscVar` through
+`ZkData/Secrets.cs` - and the one credential that is not, a GitHub token compiled into
+`GlobalConst`. The short version: it cannot be fixed from this repository, and **deleting the line
+is not a fix** - it leaves the token valid and published while removing the only thing prompting
+anyone to rotate it.
+
+## The two Web.config settings that turn off platform input filtering (2026-09-27)
+
+    <httpRuntime targetFramework="4.5" requestPathInvalidCharacters="" requestValidationMode="2.0" ... />
+
+Both have been on the security list since the first assessment and left alone twice, on the
+assumption that restoring the defaults would reject legitimate map, replay and wiki names in route
+segments. **That assumption had never been measured.** This is what measuring it found. Neither
+setting is changed here - the measurement narrows what would have to be true, and one of the two
+unknowns is now closed.
+
+### Which routes actually carry free text
+
+Six, from `Global.asax.cs`. What matters is not that the segment exists but whether the site ever
+*generates* a URL with a risky value in it:
+
+| route | what fills it | generated anywhere in this repository? |
+|---|---|---|
+| `Wiki/{node}` | `ForumThread.WikiKey` | **yes** - Forum/Thread, Forum/NewPost, the `[WikiKey]` forum tag, Autocomplete |
+| `Missions/File/{name}` | a MissionID **or** a mission name | yes, and always with the numeric `MissionID` |
+| `Missions/Img/{name}` | same | no link anywhere |
+| `Replays/{name}` | `SpringBattle.ReplayFileName`, which is `Path.GetFileName` of the engine's demo file | no link anywhere |
+| `Static/{name}` | a static page name | no link anywhere |
+| `{controller}/{action}/{id}` | ids, numeric at every call site checked | n/a |
+
+So the only segment the site builds from free text is the wiki key.
+
+### `requestPathInvalidCharacters`: the wiki route is now provably safe
+
+Its default is ``<>*%&:\?``, and it is checked against the **decoded** path, so percent-encoding a
+name does not get it past the filter.
+
+Wiki keys are validated with `Account.IsValidLobbyName`, whose charset is letters, digits,
+underscore and brackets - none of the default invalid characters, and no slash.
+`Tests.Portable/WikiKeyRouteSafetyTests.cs` asserts exactly that link, so widening the charset
+fails a test rather than producing a 400 in production.
+
+**One gap had to be closed to say that.** `ForumController.SubmitPost` validated the key when
+creating a thread and **not** when editing one, so a key creation refuses could be set by editing
+instead. Both paths run the check now.
+
+### `requestValidationMode`: the reason for `2.0` is the seven actions that accept markup
+
+`SubmitPost`, `Preview`, both `PostNews`, `ReportToAdminSubmit` and the two service endpoints carry
+`[ValidateInput(false)]` because forum posts and news legitimately contain `<`. Under
+`requestValidationMode="4.0"` that attribute does not help: validation runs at `BeginRequest`,
+before any action filter. `2.0` makes it work, which is almost certainly why it is set.
+
+All seven are POST-only. The modern equivalent of what this setting is buying is **deferred**
+validation - drop the attribute entirely and `httpRuntime` inherits `targetFramework="4.5"`, under
+which `[ValidateInput(false)]` and `[AllowHtml]` apply as written while everything else stays
+validated.
+
+**That last paragraph is reasoning, not a measurement, and nothing here can raise it to one.**
+Request validation is .NET Framework behaviour in IIS; mono does not exercise it and the .NET 9
+port does not have it at all. It needs trying on a Windows staging site.
+
+### What production data would settle the rest
+
+- **`Replays/{name}`** - whether any `SpringBattles.ReplayFileName` contains one of ``<>*%&:\?``.
+  The committed fixture stores that column as NULL for every row, so it cannot be asked here.
+- **Wiki keys that predate the fix above** - the edit path never validated, so a key already in the
+  database may contain anything. `SELECT WikiKey FROM ForumThreads WHERE WikiKey IS NOT NULL` and
+  check it against the same charset.
+
+Both are one query each against the live database, and both have to come back empty before
+`requestPathInvalidCharacters` is worth touching.
 
 ## Related work in progress
 

@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Linq;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -156,10 +156,35 @@ namespace Tests.Database
             var id = RatingPipeline.BusiestPlayer;
             var rating = RatingPipeline.Casual.GetPlayerRating(id);
 
+            // Asserted first, and separately, because this test's premise depends on it: until the
+            // pass finishes, GetTopPlayers answers from the database ordered by LadderElo and
+            // ignores ladder activity, so it returns ten players from a historical fixture. That
+            // happened in CI on 2026-09-26, and the message it failed with - "no fixture player is
+            // recent enough to be ranked" - pointed at the data rather than at the race.
+            Assert.IsTrue(RatingPipeline.FullPassFinished(RatingPipeline.Casual),
+                "the WHR pass has not finished, so GetTopPlayers is answering from the database "
+                + "and the assertions below are about the wrong code path");
+
             Assert.IsTrue(rating.LastGameDate > 0, "the busiest player should have a computed rating");
             Assert.IsFalse(rating.Ranked, "a player last seen years ago should not be on the ladder");
-            Assert.AreEqual(0, RatingPipeline.Casual.GetTopPlayers(10).Count,
-                "no fixture player is recent enough to be ranked");
+            // The claim is "nobody here is ranked", and this asserts exactly that - for every
+            // player the ladder hands back, rather than by counting them.
+            //
+            // Counting was wrong, and wrong in a way that passed most of the time. GetTopPlayers
+            // keeps laddersCache in a FIELD: the branch that runs before the pass finishes fills
+            // it from the database ordered by LadderElo, which ignores ladder activity, and the
+            // top-up guard below it is `laddersCache.Count < count` - false at exactly count. So
+            // one call during the pass leaves ten database rows in the cache permanently, and
+            // asserting zero fails.
+            //
+            // That fallback is deliberate; the comment in WholeHistoryRating defends it, so "the
+            // list is empty" was never something the code promised. What it does promise is that
+            // a player last seen years ago is not ranked, which is path-independent.
+            foreach (var player in RatingPipeline.Casual.GetTopPlayers(10))
+                Assert.IsFalse(RatingPipeline.Casual.GetPlayerRating(player.AccountID).Ranked,
+                    "the ladder returned " + player.Name + ", whose last game is historical - "
+                    + "GetTopPlayers may fall back to a database ordering, but nothing in this "
+                    + "fixture should come back RANKED");
         }
 
         [TestMethod]
@@ -184,6 +209,57 @@ namespace Tests.Database
             var first = RatingPipeline.Casual.GetPlayerRating(id).RealElo;
             var second = RatingPipeline.Casual.GetPlayerRating(id).RealElo;
             Assert.AreEqual(first, second, 0f, "the same account gave two different ratings");
+        }
+
+        /// <summary>
+        /// The ladder is served from the ladder once the pass has finished, not from the database
+        /// ordering the degraded path produces.
+        ///
+        /// This is the regression test for laddersCache surviving the transition. WholeHistoryRating
+        /// calls GetTopPlayers itself while completelyInitialized is still false, which fills the
+        /// cache from a query ordered by LadderElo that ignores ladder activity; UpdateRankings has
+        /// already cleared the cache by then, so that call was the last writer and nothing cleared
+        /// it again until the next ladder pass.
+        ///
+        /// **How much this test can prove, honestly.** The pipeline calls ForceRatingsUpdate after
+        /// Init, and that second pass runs UpdateRankings again - this time with the flag already
+        /// set - which rebuilds the cache from the ladder and hides the bug. So in the default
+        /// configuration this test passes either way, and it was only shown to catch the defect by
+        /// suppressing that second update: without the fix it then fails with Expected:<0>
+        /// Actual:<10>, the same signature CI produced, and with the fix it passes.
+        ///
+        /// That is also why the fix belongs in the production code rather than in a wait here: what
+        /// heals it today is a second pass that happens to follow, not anything guaranteeing it.
+        /// </summary>
+        [TestMethod]
+        public void The_ladder_is_rebuilt_once_the_pass_has_finished()
+        {
+            var ladder = RatingPipeline.Casual.GetTopPlayers(10);
+
+            Assert.AreEqual(0, ladder.Count,
+                "every battle in the fixture is historical, so the ladder is empty - a non-empty "
+                + "answer here is the database ordering, which ignores ladder activity");
+        }
+
+        /// <summary>
+        /// A request for more than 200 players does not disturb the ladder.
+        ///
+        /// It is answered from the database ordered by LadderElo whatever the pass has done, and
+        /// it used to write that answer into the same field the ladder is cached in - so the next
+        /// ordinary call found the cache no smaller than the count it wanted and served a database
+        /// ordering instead of the ladder.
+        ///
+        /// Deterministic, unlike the timing-dependent version of this: one call, then the other.
+        /// </summary>
+        [TestMethod]
+        public void A_large_request_does_not_replace_the_ladder()
+        {
+            var large = RatingPipeline.Casual.GetTopPlayers(250);
+            Assert.IsTrue(large.Count > 0, "the fixture has accounts, so the database answer is not empty");
+
+            Assert.AreEqual(0, RatingPipeline.Casual.GetTopPlayers(10).Count,
+                "the ladder is still empty - every battle in the fixture is historical - and the "
+                + "large request above must not have left its database ordering behind");
         }
     }
 }
