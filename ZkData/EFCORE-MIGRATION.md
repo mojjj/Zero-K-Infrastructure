@@ -459,6 +459,346 @@ implementor is `Punishment`, whose `AfterChange` refreshes a static cache throug
 of its own, and that second connection would block on this transaction's uncommitted rows.
 The events run through the identical loop, so the dispatch is exercised there instead.
 
+## Serving a page
+
+`ZeroKWeb.Core` asks whether the views compile. `ZeroKWeb.Render` asks whether one renders.
+Neither has routing, a controller or a request - and the views are full of
+`Html.ActionLink`, which needs all three.
+
+`ZeroKWeb.Host` is an ASP.NET Core application that answers one:
+
+    ZK_CONNECTION_STRING=...zk_test ./tools/run-host.sh
+
+    GET /Forum/Path/9 -> 200
+    <h2>
+        <a href="/Forum">Forum index</a>&nbsp; &gt;
+        <a href="/Forum?categoryID=9">Help and bugs</a> &nbsp; &gt;
+    </h2>
+
+The action is one out of the real `ForumController` - the breadcrumb, built exactly as
+`ForumController.cs:234` builds it, handed to `Views/Forum/ForumPath.cshtml`. The category
+comes out of the fixture through EF Core; the links come out of routing.
+
+### It serves a page
+
+    GET /Home/NotLoggedIn -> 200, 10024 bytes
+       ok    the view's own content is there
+       ok    Page.Title reached the layout's <title>
+       ok    it is a whole document
+       ok    the script bundle rendered its files
+       ok    the style bundle rendered its files
+       ok    TopMenu rendered inside the layout
+
+Ten kilobytes of Zero-K, on .NET 9. `Home/NotLoggedIn.cshtml` is the site's own view,
+unmodified; returning a `ViewResult` rather than a partial runs `_ViewStart`, which picks up
+`Shared/_SiteLayout.cshtml`, which pulls in `TopMenu`, `LoginBar`, the bundles and every
+helper behind them. `Page.Title` is set in the view and read back in the layout's `<title>`,
+so the MVC 5 ambient works across that boundary too.
+
+Three things had to be true first, and two were found by the page failing rather than by
+reading:
+
+- `PrintAccount` - forty lines, the most-used helper on the site - and porting it took
+  `compiles` from 29 to **35**, because six views were waiting on that one method.
+- `_SiteLayout` writes `Path.GetFileName(...)`, and ASP.NET Core's `RazorPage` has its own
+  `Path` property, a string, which shadows `System.IO.Path`. Fully qualifying it in the view
+  is **the first edit to a production view in this port** - safe to reason about without
+  compiling, because the name already resolves to that type on MVC 5.
+- The host had no web root, so `Server.MapPath("~/img/screenshots")` threw. The site's static
+  content lives in `Zero-K.info/`, and the host now points at it. That one was a missing
+  configuration rather than a porting problem, and it only showed up because a page was
+  actually requested.
+
+**What it still does not do** is choose its layout the way the site does. The site's
+`_ViewStart.cshtml` reads `ViewContext.IsChildAction` - a property, so no shim reaches it -
+and the host supplies its own, picking the layout that file picks for an ordinary non-ajax
+request. That is every request this host serves, and it is still a difference.
+
+`_ViewStart` is worth a note, because it is where a shim stopped being enough. It reads
+`ViewContext.IsChildAction`, and MVC 5 exposes that as a **property**. C# has no extension
+properties, so the shim - which can only be a method - cannot satisfy it. That file needs an
+edit rather than a shim, and it is the first place in the view port where that is true.
+
+The route table defaults to `Home/Index`, as MVC 5's does. That detail matters more than it
+looks: with `Forum` as the default, `Html.ActionLink("Forum index", "Index")` renders as `/`
+because routing elides the defaults - correct, and indistinguishable from a broken link. The
+first version of this check asserted the wrong URL for exactly that reason.
+
+### Chasing the layout, and what stops it
+
+Serving a *page* rather than a view means `Shared/_SiteLayout.cshtml`, and it turned out to
+be four steps deep. Three helpers that emit links were ported - `PrintFaction`, `PrintClan`,
+`PrintDropships` - which need URL generation; MVC 5 reached it through another ambient
+static, and here it comes from the helper's own `ViewContext`, so they need no ambient at
+all.
+
+`System.Web.Optimization` is .NET Framework only and has no successor, which §3 lists as
+"Replace". The shim emits each bundle's files individually and unminified, in the order
+`BundleConfig` declares them - which is exactly what the real bundler does in debug mode, so
+it is a faithful development answer and deliberately not a production one: 13 script tags
+where the site serves one. Whoever chooses the build step replaces it.
+
+`_SiteLayout` also opens with `@using WebGrease.Configuration` and never mentions WebGrease
+again. One dead line, and because a `using` of a missing namespace is a *declaration* error,
+it was suppressing every body error in the layout, TopMenu and LoginBar - so all three looked
+one fix away when they were not. Deleting the line is the right fix and is not available
+from here: nothing in this repository compiles MVC 5 views, so the removal cannot be shown to
+be safe. The namespace is supplied instead.
+
+**With the masking gone, the layout chain is blocked on something that is not a shim.**
+
+    TopMenu.cshtml       Html.RenderAction    a child action - no ASP.NET Core equivalent
+    _SiteLayout.cshtml   Server.MapPath, Request.Params, System.IO usings
+    LoginBar.cshtml      Request.Url, Html.PrintAccount
+
+`Html.RenderAction` is the one that matters. ASP.NET Core removed child actions and replaced
+them with view components, which is a different shape: a class, a `Views/Shared/Components/`
+folder, and a changed call site. **The site layout cannot render until a view in it is
+rewritten**, so the first genuine view rewrite of this port is now identified rather than
+guessed at - and it sits on the page every other page inherits.
+
+### Two more places a shim cannot reach
+
+`Request` and `Server` were properties on the MVC 5 view page, and two of their members -
+`Request.Params[...]` and `Request.Url` - are an indexer and a property. C# has no extension
+indexers or properties, so no extension method supplies them however it is written. The only
+way to keep the views unedited is to hand them an object of a different type, so the shim
+base page now returns a wrapper rather than the real `HttpRequest`. Its surface is only what
+the views use, counted rather than guessed: `Request.Url` three times, `Request.Params` once,
+`Request.IsAjaxRequest` once, `Server.MapPath` four times, `Server.HtmlEncode` once.
+
+Child actions are shimmed as **tripwires that throw**. Invoking the action and rendering its
+result would skip the filter pipeline, and one of the 14 call sites is
+`LobbyController.ChatNotification`, which carries `[Auth]` - a shim that quietly rendered an
+authorization-protected action to an anonymous visitor is the failure mode this port has
+already produced three times in measurement and must not produce in behaviour. `TopMenu`
+guards its call with `Global.IsAccountAuthorized`, which is why the layout can render at all
+before this is resolved.
+
+With those, `TopMenu.cshtml` compiles. Two blockers stand between here and a rendered page:
+
+- **`_SiteLayout` writes `Path.GetFileName(...)`, and ASP.NET Core's `RazorPage` has a
+  `Path` property of its own** - the view's path, a string. It shadows `System.IO.Path`, so
+  the call binds to a string and fails. Hiding the framework's property would be worse than
+  the problem. The fix is to write `System.IO.Path.GetFileName(...)` in the view, which means
+  **the first edit to a production view in this port** - and, unusually, one that can be
+  reasoned about without compiling: fully qualifying a name that already resolves to that
+  type on MVC 5 changes nothing there.
+- **`LoginBar` wants `Html.PrintAccount`**, forty lines of formatting and URL generation.
+  Portable, but exactly the shape that produced two transcription defects out of ten far
+  simpler methods.
+
+### The forum parser, linked whole
+
+`Html.BBCode` renders every forum post and wiki page, and it is not a formatter: it calls
+`new ForumWikiParser().TranslateToHtml(str, helper)`, and that parser is **40 files and 2000
+lines** under `Zero-K.info/ForumParser`.
+
+It did not need rewriting. The `HtmlHelper` appears in only five places in the whole
+subsystem, and only to be passed to helper calls - four of which were already ported. So a
+**global using alias** maps MVC 5's type name onto ASP.NET Core's interface:
+
+    global using HtmlHelper = Microsoft.AspNetCore.Mvc.Rendering.IHtmlHelper;
+
+and 2000 lines compile unedited. The alternative was changing the parameter type in
+production code, which would break the build that still runs the site.
+
+Linking it surfaced a trail of stale imports, each of which is one dead line holding up a
+subsystem: `System.Web.Mvc.Html` and `Microsoft.Ajax.Utilities` in `WikiLinkTag`,
+`ZkData.Migrations` in `Tag`, and - the odd one - `Antlr.Runtime.Misc.Func<T, bool>` as a
+parameter type in `ParserExtensions`, four times. That is Antlr's own delegate rather than
+`System.Func`, resolved by an IDE years ago and carried since. All are supplied as namespaces
+rather than deleted, for the reason WebGrease is.
+
+`JetBrains.Annotations` was different: not missing, but present *and internal*, shipped inside
+one of the port's own package dependencies, so `[StringFormatMethod]` resolved and then failed
+as inaccessible. A public declaration settles it.
+
+    compiles   39 -> 46
+
+`BBCodeCached` is still blocked, on `Global.ForumPostCache` - the web project's cache object,
+not anything about rendering.
+
+### A measurement project cannot measure itself
+
+`Mvc5Request.IsAjaxRequest` was written as `request?.Headers[...] == "XMLHttpRequest"`, which
+is ambiguous (`CS0034`) because `Headers[...]` is `StringValues`. The same mistake had
+already been made and fixed once in `Mvc5PageCompat`.
+
+It survived because **`ZeroKWeb.Core` cannot report it**: its views carry declaration errors,
+so no method body in that project is bound - including the shims' own. Only `ZeroKWeb.Render`
+and `ZeroKWeb.Host`, which contain just the views that compile, ever type-check the shim code
+at all.
+
+This is not a small caveat. Linking the forum parser produced an inventory of **46 compiling
+views while the parser itself did not compile** - `PrintBattle` and
+`Utils.StripInvalidLobbyNameChars` were missing, and `ZeroKWeb.Core` reported none of it. The
+number was true and useless at the same time.
+
+Nothing new is needed to catch this - `tools/render-view.sh` and `tools/run-host.sh` build
+exactly those projects and both run in CI. What is needed is the habit: **after touching a
+shim or linking new code, run those two before believing the inventory.**
+
+## The first controller
+
+The 34 views in `waiting-on-controllers` do not want controller *logic* - they want the view
+models declared inside controllers, and `ZeroKWeb.Models.CommentList`. So the first controller
+port is `ModsController`, 147 lines and the smallest, linked whole rather than rewritten.
+
+It needed one thing: `[Auth]`.
+
+**`AuthAttribute` is now ported, and it is the first authorization code in this port.** The
+original extends MVC 5's `AuthorizeAttribute` and does two things - send an unauthenticated
+visitor to `Home/NotLoggedIn` with a `ReturnUrl`, and answer 403 when a `Role` is named and
+the account does not hold it. ASP.NET Core has no `AuthorizeAttribute` of that shape, so the
+same two decisions are written against `IAuthorizationFilter`, in the same order, walking the
+`AdminLevel` flags the same way.
+
+It **fails closed**: with no authentication middleware, `Global.Account` is null, so every
+`[Auth]` action redirects - which is what the original does for an anonymous visitor, not a
+special case invented here.
+
+The two earlier appearances of authorization stay as they were, for reasons that have not
+changed: `Global` still reads the account out of `HttpContext.Items` because nothing populates
+it, and child actions still throw rather than run an action whose filters would be skipped.
+
+    compiles                 46 -> 47
+    waiting-on-controllers   34 -> 29
+
+One conflict had to be settled. Controllers write `db.Entry(x).State = EntityState.Added`;
+EF Core's setter wants EF Core's enum, while `using System.Data.Entity` finds `ZkData.Core`'s
+shim enum, and two structurally identical enums are still two types. The alias is scoped to
+the web port projects rather than fixed in `ZkData.Core`, because that shim exists for entity
+code comparing `entry.State == EntityState.Modified` against `ZkDataContext.EntityEntry`,
+whose `State` really is the EF6-shaped type. Both readings are right in their own project.
+
+### A second controller, and how far the others are
+
+`MyController` links too, taking `compiles` to **50** and `waiting-on-controllers` to 25. It
+needed three `GlobalConst` members moved, `Response.Write`/`Flush` (ASP.NET Core's response is
+asynchronous; the shim blocks on it, which is what the original code does because it was
+written against a blocking API), and one edit to the controller itself.
+
+**That edit is worth separating from the others.** `Request.Form.AllKeys` is a *property*, and
+C# has no extension properties - the fifth time that has decided something here. So it is
+fixed in the controller: `Request.Form.Keys.Cast<string>()`, which compiles on both
+frameworks. Unlike a view edit, **this one is verifiable from Linux** - `tools/build-website.sh`
+compiles the Framework C#, and it does. Controller edits can be checked here; view edits
+cannot. That asymmetry decides which of the two is safe to make.
+
+Measured properly, the remaining controllers are close:
+
+| errors | controller | what it wants |
+|---:|---|---|
+| 1 | `BattlesController` | `ReplayStorage`, which lives in **ZkLobbyServer** |
+| 2 | `AdminController` | `DbCloner` (needs `System.Data.SqlClient`) |
+| 5 | `ChartsController` | a dead `System.Web.Helpers` using |
+| 12 | `PlanetwarsAdminController` | a dead `EntityFramework.Extensions` using |
+| - | `TourneyController` | `TourneyBattle`, eight times - **live lobby-server objects** |
+
+Two of those are the same finding: **`BattlesController` and `TourneyController` are blocked on
+`ZkLobbyServer`**, which is Phase 1's subject. An empty namespace would let both compile while
+hiding exactly the coupling Phase 1 exists to remove, so neither is shimmed.
+
+### A third controller, and a shim that would have lied
+
+`ChartsController` links. It wanted `MemCache` - 35 lines of `ConcurrentDictionary` in the
+web project, linked as it stands - and `db.Database.CommandTimeout = 600`, which is EF6's
+settable property. `SetCommandTimeoutCompat` already exists in both `ZkData/DbCompat.cs` and
+its EF Core twin for exactly this, so the nine call sites move onto it. Another verifiable
+controller edit.
+
+**`PlanetwarsAdminController` was nearly given a shim that would have lied.** Its
+`using EntityFramework.Extensions` passes the same test every dead using here has passed - one
+occurrence, the using line itself - so it was shimmed as an empty namespace. It is not dead:
+that namespace supplies `DbSet<T>.Delete()` and `IQueryable<T>.Update()`, EF6's batch
+operations, which the controller calls six times **without naming the namespace again**.
+
+The empty shim compiled. It would have thrown at runtime. EF Core's `ExecuteDelete` and
+`ExecuteUpdate` are a different API, so that controller needs porting rather than shimming,
+and the shim is removed with the reason written where the next person will look.
+
+That makes two namespaces deliberately not shimmed - this and `ZkLobbyServer` - and the test
+that distinguishes them from the seven that are is not "how many times does the name appear"
+but "does anything in the file use what the namespace provides".
+
+    compiles                 50 -> 51
+    waiting-on-controllers   25 -> 24
+
+### Measuring controllers, masked again
+
+The first pass at that table said `AdminController` had **zero** errors. It has four. The
+measurement built `ZeroKWeb.Render` directly, which includes all 116 views rather than the
+compiling set, so declaration errors from the other views suppressed every method body -
+including the controllers'. Fourth time this mechanism has produced a confident wrong number
+in this port. The table above is measured through `tools/render-view.sh`, which uses only the
+views that compile.
+
+### Every remaining controller, and what stops it
+
+Four controllers link: `Mods`, `My`, `Charts`, `Forum`. The other nine were each measured
+through `tools/render-view.sh`, and none of them is waiting on a shim - each wants something
+that has to be decided or built.
+
+| controller | blocked on | kind |
+|---|---|---|
+| `Battles`, `Tourney`, `Users` | `ZkLobbyServer` / `Global.LobbyApi` - `ReplayStorage`, live `TourneyBattle` objects cast and mutated, and the lobby API itself | **Phase 1's coupling**, reached from Phase 3 |
+| `PlanetwarsAdmin` | `PlanetwarsEventCreator`, `Utils.Shuffle`, `Database.CommandTimeout` | ordinary porting; its `EntityFramework.Extensions` blocker is **solved** below |
+| `Clans`, `Maps`, and the two News controllers | `HttpPostedFileBase` | file upload; ASP.NET Core binds `IFormFile` |
+| `Maps` | `AutoRegistrator`, `ZkData.UnitSyncLib` | native interop with unitsync |
+| `Home` | `DotNetOpenAuth` | .NET Framework only, project discontinued |
+| `Admin` | `System.Data.SqlClient`, `Response.Write` | done - both solved here |
+
+`Users` moved into the first row while this was written. Its `EntityFramework.Extensions`
+blocker is gone, and behind it was `Global.LobbyApi` - so **three** controllers are gated on
+the lobby-server split, not two. The earlier measurement could not see that: the dead usings
+in front of it were declaration errors, and those stop every method body in the file binding.
+
+**`HttpPostedFileBase` is the one worth naming as a trap.** It is an abstract class, and a shim
+of the same shape would compile: the actions take it as a parameter and read `InputStream`,
+`FileName`, `ContentLength`. But ASP.NET Core's model binder knows nothing about it, so those
+parameters would bind to null and every upload would silently do nothing. That is the
+`EntityFramework.Extensions` mistake again - compiles, then fails at runtime - so it is not
+shimmed. Four controllers change signature to `IFormFile` when the builds diverge.
+
+So the controller path is not blocked on effort. It is blocked on three decisions already
+named - the lobby-server split, EF Core's batch API, and divergence from the MVC 5 build -
+plus two libraries that need replacing outright.
+
+### EF6's batch operations, implemented rather than shimmed
+
+`EntityFramework.Extensions` gave EF6 `DbSet<T>.Delete()` and
+`IQueryable<T>.Update(x => new T { ... })`: one statement against every row a query matches,
+without loading anything. EF Core 7 grew the same capability as `ExecuteDelete` and
+`ExecuteUpdate`, so `Mvc5Compat/BatchOperationsCompat.cs` is a translation, not a
+reimplementation - the database does identical work either way.
+
+`Update` is where the work is. EF6 takes a member initialiser and EF Core wants a chain of
+`SetProperty` calls, so the initialiser is taken apart and rebuilt as that chain. Arbitrary
+expressions survive, not only constants: whatever was on the right-hand side reaches EF Core
+unchanged for it to translate.
+
+One detail cost a wrong turn worth recording. `SetPropertyCalls<T>.SetProperty` takes
+**`Func<T, TProperty>`, not `Expression<Func<T, TProperty>>`** - the lambdas live *inside* the
+expression tree EF Core parses, so they are passed straight through as `LambdaExpression`s,
+exactly as the compiler emits for `setters.SetProperty(x => x.A, x => 1)`. Reflecting for an
+`Expression<>` parameter finds no overload at all.
+
+**It is checked against a real database, not just compiled**, because the alternative to this
+file was an empty namespace that also compiled and would have thrown on an admin page that
+deletes planets. `ZeroKWeb.Render` now runs both operations inside a transaction it rolls
+back: that the row count matches the query, that the rows really changed, that a `null`
+assignment lands, and that the fixture is untouched afterwards.
+
+### The next structural blocker is unobtrusive AJAX
+
+`ModsController` links, but `Mods/GameModesIndex.cshtml` still does not compile, and what it
+wants is `Ajax`, `Global.GetAjaxOptions`, `GridHelpers` and `UniGrid<>` - MVC 5's unobtrusive
+AJAX helpers and the site's grid built on them. ASP.NET Core removed that surface entirely.
+
+**19 views use it.** Like child actions, it is a rewrite rather than a shim, and like child
+actions the rewrite cannot be shared with the MVC 5 build.
+
 ## A defect the port found
 
 `CampaignEvents` had
@@ -522,6 +862,292 @@ The errors that were outstanding before this, now cleared:
 
 That last one is where the two blockers meet: an entity class that cannot reach .NET 9
 because it resizes an image. It is exactly what `IImageProcessor` exists for.
+
+## The views, measured
+
+`ZkData.Core` is the data half of Phase 3. The other half is MVC 5 → ASP.NET Core, and its
+largest unknown was the views: **nothing in this repository had ever compiled one.** Mono
+ships no `aspnet_compiler.exe`, so `tools/build-website.sh` checks C# only; the Windows
+runner compiles them but records nothing. Phase 0 edited 11 views and Phase 5 rewrote the
+galaxy map, both unverified.
+
+`ZeroKWeb.Core` does for the views what `Tests.Portable` did for the code - links the real
+files, compiles them on .NET 9, and turns the failures into a number:
+
+    ./tools/view-port-report.sh            print the inventory
+    ./tools/view-port-report.sh --check    fail if it no longer matches the committed one
+
+Of 116 views under `Zero-K.info/Views`:
+
+| | |
+|---|---|
+| **51** | compile against ASP.NET Core today |
+| **24** | name a type from the unported web project; blocked on it whatever else is also wrong |
+| **9** | Razor itself rejects: eight use `@helper`, removed in ASP.NET Core, and `Forum/Thread.cshtml` puts C# in a tag helper's attribute area |
+| **32** | something else missing |
+
+**Read the 51 carefully: it is not the 37 first reported.** The first version of this report said 37, and 37
+was wrong - see below. What is true is that the *view-language* work is small: nine files
+use a Razor construct that no longer exists. The rest is API surface, and most of it belongs
+to the web project rather than to the views.
+
+### The number was wrong the first time, and why
+
+**Roslyn does not bind method bodies at all if the compilation has a declaration-level
+error.** A single build of all 116 views has 66 of them - a view whose `@model` type is
+missing is a broken field declaration - so *no* view's body is ever bound, and every
+body-level mistake in the other 50 goes unreported. This report read that silence as
+"compiles", and a view rewritten to call `ThisTypeDoesNotExistAnywhere` sat in the clean
+bucket without a murmur.
+
+It is not an error-budget effect. This page said so first, describing a limit of about a
+hundred errors, and that was wrong: two views are enough to show it. `_ViewStart.cshtml`
+compiled alone reports its two `CS1061`s; add a single view with a missing `@model` type and
+both disappear, with twenty-odd errors in the compilation.
+
+Declaration errors are reported regardless, which is why the 66 and the 9 were right all
+along and only the "clean" bucket was fiction. So the report compiles twice: once for
+everything, then again over just the apparently-clean views - a set with no declaration
+errors in it by construction, so bodies *are* bound. Batches of 15 keep the blast radius
+small if that ever stops holding, and a batch that turns out to contain a declaration error
+is re-run one view at a time. **23 views moved out of "compiles" the moment they were
+actually compiled** - almost all calling `Html.BBCodeCached`, a helper in the unported web
+project, or `ViewContext.IsChildAction`, which ASP.NET Core removed.
+
+Twice now this harness has reported health it had not measured: first when a build that
+failed before touching a view produced no diagnostics, and then this. Both failure modes end
+the same way - silence read as success - and both now fail loudly instead. A batch that
+compiles nothing exits 2, and a view reported clean without having been re-batched is counted
+under `UNVERIFIED` rather than under `compiles`.
+
+### What the blocked views actually want
+
+Compiled in a declaration-clean batch, the 23 views whose only trouble is inside a method
+body name five things between them, and they divide cleanly:
+
+| | |
+|---|---|
+| `GlobalConst.MetalIcon`, `.EnergyIcon`, `.CanChangeClanFaction` | existed already, just not in the portable half of `GlobalConst` - **moved** |
+| `Utils.Description(this Enum)` | pure reflection, stranded in the half of `Utils.cs` that needs .NET Framework - **moved** |
+| `ToAgoString`, `StarType` | pure, but declared in `namespace System.Web.Mvc` inside the web project, which is how MVC 5 views see them without a `using` |
+| `ViewContext.IsChildAction` | child actions were **removed** in ASP.NET Core; view components replace them |
+| `HttpRequest.IsAjaxRequest` | removed; the replacement is a one-line check of `X-Requested-With` |
+| `Page` | MVC 5's dynamic page object, 5 uses; no ASP.NET Core equivalent |
+
+The first two rows moved between files of the same partial class in the same namespace, so no
+call site anywhere notices and the Framework build is unaffected. That is the whole of what
+is mechanical here, and it moved one view.
+
+That paragraph originally continued "the rest is not mechanical", and for two of the five
+that was too cautious. `ToAgoString` and `StarType` are pure, and the trick already used
+three times over works on them too: split them into a sibling file **keeping the namespace
+`System.Web.Mvc`**, which looks absurd in a file that no longer mentions MVC and is exactly
+the point - MVC 5 views see them without a `using` because `Views/Web.config` imports that
+namespace, so keeping it leaves the Framework build byte-identical. The .NET 9 side imports
+it explicitly.
+
+The other three needed a decision rather than a move, and it turned out to be the same
+decision three times: **give the views the MVC 5 surface instead of editing it out of them.**
+
+- **`Page`** is System.Web.WebPages' dynamic per-page bag, and 43 views write
+  `Page.Title = "..."` for the layout to read back. ASP.NET Core's `ViewBag` does precisely
+  that job, so a Razor base class exposing `public dynamic Page => ViewBag;`, set for every
+  view by `@inherits` in `_ViewImports.cshtml`, means 43 files need no edit at all.
+- **`Request.IsAjaxRequest()`** was dropped but the convention it reads was not; one line
+  restores it.
+- **`ViewContext.IsChildAction`** is the one genuine judgement. ASP.NET Core removed child
+  actions and with them the reason for the question - `_ViewStart` does not run for partials
+  or view components - so `false` is the faithful answer rather than a stub. It lives in the
+  shim where it can be argued with, not buried in a view.
+
+### Where the mechanical tail runs out
+
+Three more `GlobalConst` members moved, `GalaxyMapGeometry` turned out to be pure and
+standalone and was linked as it stands, and `Request` joined the shim base page. That took
+`compiles` to 21, and it is about the end of what moving files can do.
+
+What is left across the 46 body-blocked views:
+
+| uses | symbol |
+|---:|---|
+| 69 | **`Global`** |
+| 4 | `Request.Url` |
+| 2 | `Server` |
+| 1 | `File` |
+
+**`Global` is the wall, and what the views want from it is the signed-in user.**
+
+| uses | member |
+|---:|---|
+| 87 | `Global.Account` |
+| 31 | `Global.IsModerator` |
+| 24 | `Global.AccountID` |
+| 15 | `Global.IsAccountAuthorized` |
+| 15 | `Global.GetAjaxOptions` |
+| 10 | `Global.IsLobbyAccess` |
+
+MVC 5 let the application expose the current user as a **static**, and 46 views read it that
+way. ASP.NET Core has no equivalent and deliberately so: per-request state belongs to the
+request.
+
+That is now shimmed, and the shim **deliberately keeps a pattern ASP.NET Core dropped on
+purpose**. It is still the right move for a port: it changes one thing at a time, leaves 46
+view files untouched and the MVC 5 build alone. Removing the ambient is a worthwhile second
+step and a separate one - it means deciding what those 46 views read instead, and editing
+every one of them.
+
+One detail did not survive translation. The original reads `HttpContext.Current.User` and
+casts it to `Account`, because MVC 5 accepted any `IPrincipal`. ASP.NET Core's `User` is a
+`ClaimsPrincipal` and cannot be an entity, so the shim carries the account in
+`HttpContext.Items`, to be put there by the authentication middleware the ported application
+will have. Until that exists it answers `null` - which is what the original answers for an
+anonymous request.
+
+`Global.LobbyApi` is the one member left unshimmed, and it is Phase 1's subject: the view
+port and the lobby-server split are gated on the same object.
+
+### The next wall: the view helper library
+
+With `Global` answered, what 55 views want is `Html.PrintAccount`, `Html.BBCodeCached`,
+`Html.PrintMetal` and 26 more - **29 distinct extension methods** out of the 49 in
+`Zero-K.info/AppCode/HtmlHelperExtensions.cs`, 837 lines written against MVC 5's
+`HtmlHelper` and returning `MvcHtmlString`.
+
+This is the first thing in the view port that is neither a file move nor a shim. Porting it
+means rewriting those methods against `IHtmlHelper` and `IHtmlContent`, and they emit the
+HTML the site is made of, so it is work where behaviour has to be checked rather than
+assumed - which is what `ZeroKWeb.Render` is for.
+
+Two of the 29 have no equivalent at all: `Html.Action` and `Html.RenderAction` are child
+actions, which ASP.NET Core replaced with view components.
+
+#### Ten of them are ported, and the exercise is instructive
+
+The pure formatters first - `PrintEnergy`, `PrintMetal`, `PrintBombers`, `PrintWarps`,
+`PrintDate`, `PrintLines` and their overloads - whose whole body is a `string.Format` over
+their arguments. `MvcHtmlString` becomes `HtmlString`; both mean "already-encoded HTML, do
+not escape".
+
+**Transcribing ten methods by eye produced two defects.** `PrintWarps(double?)` gained a
+`Math.Floor` its original does not have, and `PrintMetal(double?)` lost the
+`style='color:#00FFFF;'` its original does have. Both were found by reading the source again,
+not by a test - and neither would have shown up as anything but slightly wrong HTML on a
+page. That is the standing risk in this part of the port, which is why
+`ZeroKWeb.Render` now asserts each helper's **exact bytes** against what MVC 5 emits, with
+the expected strings written out in full rather than computed.
+
+**One difference does not survive the move at all.** `PrintLines` is
+`helper.Encode(text).Replace("\n", "<br/>")`. MVC 5's `Encode` is `HttpUtility.HtmlEncode`,
+which leaves a newline alone, so the `Replace` finds it. ASP.NET Core's encoder escapes it to
+`&#xA;` first, so the `Replace` matches nothing and **every line break vanishes** - silently,
+in forum posts and descriptions, with no error anywhere. Splitting before encoding restores
+the original output.
+
+**And a claim made here earlier was wrong.** This page said ASP.NET Core's encoder escapes
+non-ASCII "where MVC 5 wrote it through". MVC 5 does not write it through:
+`HttpUtility.HtmlEncode("Müller")` is `M&#252;ller`, and `WebUtility.HtmlEncode` gives exactly
+the same string. Run side by side under mono:
+
+    HttpUtility: M&#252;ller a\nb &lt;x&gt;
+    WebUtility:  M&#252;ller a\nb &lt;x&gt;
+
+So the fix is byte-faithful after all, and there is no remaining difference to leave alone -
+only `IHtmlHelper.Encode`, which is a third function again and the one to avoid. The mistake
+was caught by writing the expected bytes down and running them, which is the argument for
+writing them down.
+
+### Fixing a blocker reveals the next one
+
+`compiles` went 15 → 20. `other` went 26 → **53**, and that is not a regression: binding stops
+at the first problem in an expression, so a view reporting one missing symbol is reporting a
+floor. `Battles/BattleDetail.cshtml` reported a single `CS0246` while `Page` was unresolved;
+with `Page` supplied it reports five errors, having got far enough to find `Global`,
+`GlobalConst.BaseSiteUrl` and three more.
+
+So "14 compile" was a floor in a second sense, beyond the measurement bug that produced it.
+Every shim uncovers more work, and the totals will keep moving in both directions for a
+while. That is the shape of this port, and a report that only ever went up would be lying.
+
+The bucket rule changed with it. `waiting-on-controllers` used to require that *every* error
+name an unported type; once binding got further those views began reporting other errors too
+and the bucket emptied while nothing about them had changed. It now means *any* reference to
+a type the port does not have - because such a view cannot compile until that type moves,
+whatever else is also wrong, and what else is wrong is not knowable until then.
+
+### One of them now renders
+
+`ZeroKWeb.Render` takes the other half of that: it renders `Maps/MapTags.cshtml` on .NET 9
+with a `Resource` read out of the fixture through EF Core, and checks the HTML against the
+row it came from.
+
+    ZK_CONNECTION_STRING=...zk_test ./tools/render-view.sh
+
+`MapTags` was chosen because it is the plainest of the 14 that compile - it takes a
+`ZkData.Resource`, sets its own layout, calls no helper from the unported web project, and
+its whole output is decided by the model. What this proves is the **seam**, not the view: a
+row read through EF Core reaches the Razor engine on .NET 9 and comes back as HTML that
+depends on that row's values.
+
+Five maps are rendered, not one. A view that ignored its model entirely would still satisfy a
+single-row check if the expected strings happened to sit in the template, so the harness also
+asserts that rows differing in any field the view reads produce different HTML, and rows
+agreeing on all of them produce identical HTML. That check earned its place immediately by
+failing - against a correct view, because the first version of the key left out
+`MapIsSpecial` and `MapIsAssymetrical`.
+
+The project can only contain the views that compile, since one that does not build produces
+no assembly to run. That set is generated from the committed inventory rather than listed by
+hand, so it grows on its own as views are fixed.
+
+Two things this does **not** establish, and they matter:
+
+- **One view is not 116.** The other 102 have never been rendered, and the 14 that compile
+  are the easy ones by construction. A view that compiles can still throw on its first
+  request.
+- **It does not clear Phase 0's edits.** All nine views using the `PostLink` helper are
+  blocked, because the helper itself lives in the unported web project. The report says *why*
+  they are unverified; it does not verify them.
+
+`_ViewStart.cshtml` is worth singling out, because every view runs through it and it uses
+`ViewContext.IsChildAction` and `Request.IsAjaxRequest()` - both removed in ASP.NET Core.
+
+### What this found on its first CI run, which was not about views
+
+The check failed, and not on a view. `ZkData.Core` itself would not compile:
+
+    ZkData/Ef/WHR/WholeHistoryRating.cs(567,69): error CS0023:
+    Operator '.' cannot be applied to operand of type 'void'
+
+It built here and failed there on identical source, with the same SDK version in the
+workflow file. The reason is that the version in the workflow file is not the version that
+ran. **The runner has SDK 10.0.12 installed beside the 9.0.318 `setup-dotnet` installs, and
+with no `global.json` the build takes the higher one** - so CI was compiling this port as
+C# 14 while every local check compiled it as C# 13.
+
+Under C# 14 an array converts to `Span<T>`, which brings `MemoryExtensions.Reverse` - an
+in-place reverse returning `void` - into overload resolution ahead of `Enumerable.Reverse`.
+`Ranks.Percentiles` is a `float[]`, so `Ranks.Percentiles.Reverse().ToArray()` stopped
+meaning what it says.
+
+Here that is a compile error, which is the lucky case. **The same expression with its result
+discarded would silently start mutating the array in place instead of returning a reversed
+copy** - no diagnostic, changed behaviour. One call site in the linked sources was exposed;
+`WholeHistoryRating.cs:586` writes `.Select(x => x).Reverse()`, which reads like someone
+already met this and worked around it.
+
+Two fixes, because there are two problems:
+
+- The call site now says `Enumerable.Reverse(Ranks.Percentiles)` by name. Verified to compile
+  under **both** SDK 9 and SDK 10, and `db/compare-ratings.sh` confirms the ratings are
+  unchanged on both stacks - which is what that check is for.
+- `LangVersion` was `latest` in all three net9 projects, meaning "whichever C# the newest
+  SDK on this machine supports". It is now `13.0`. A project whose entire purpose is the
+  claim *compiles on .NET 9* cannot leave the language version to whatever is installed.
+  `tools/view-port-report.sh` likewise always builds through `tools/dotnet.sh`, because the
+  Razor compiler ships inside the SDK and its diagnostics would otherwise vary by runner.
+
+No `global.json` was added: it would apply to the Windows build too, on a machine I cannot
+test.
 
 ## Order of work
 

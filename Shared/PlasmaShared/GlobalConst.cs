@@ -91,7 +91,6 @@ namespace ZkData
         
 
 
-        public static string ZkDataContextConnectionString;
 
         public static string BaseImageUrl;
         public static string BaseSiteUrl;
@@ -107,9 +106,7 @@ namespace ZkData
 
         public const int ZkLobbyUserCpu = 6667;
         public const int ZkLobbyUserCpuLinux = 6668;
-        public const int CommanderProfileCount = 6;
         public const int NumCommanderLevels = 5;
-        public const int MaxCommanderNameLength = 20;
 
 
         public const int MinDurationForPlanetwars = 0;
@@ -129,16 +126,13 @@ namespace ZkData
         public const string MissionScriptFileName = "_missionScript.txt";
         public const string MissionSlotsFileName = "_missionSlots.xml";
 
-        public const string NightwatchName = "Nightwatch";
 
         public const string ModeratorChannel = "zkadmin";
         public const string Top20Channel = "zktop20";
         public const string UserLogChannel = "zklog";
         public const string CoreChannel = "zkcore";
         
-        public const string LobbyAccessCookieName = "zk_lobby";
 
-        public const int PlanetWarsVictoryPointsToWin = 50;
         public const int VictoryPointDecay = 1;
         public const int BaseInfluencePerBattle = 32;
         public const int InfluencePerAttacker = 1;
@@ -156,14 +150,9 @@ namespace ZkData
         public const int AttackPointsForDefeat = 1;
         public const int FactionChannelMinLevel = 2;
         public const bool RotatePWMaps = false;
-        public const bool CanChangeClanFaction = true;
         public const double MaxPwEloDifference = 120;
 
 
-        public const string MetalIcon = "/img/luaui/ibeam.png";
-        public const string EnergyIcon = "/img/luaui/energy.png";
-        public const string BomberIcon = "/img/fleets/neutral.png";
-        public const string WarpIcon = "/img/warpcore.png";
 
         public const bool VpnCheckEnabled = true; 
 
@@ -171,9 +160,6 @@ namespace ZkData
         public const string TeamEmail = "Zero-K team <team@zero-k.info>";
 
 
-        public const int ForumPostsPerPage = 20;
-        public const int MinNetKarmaToVote = -30;
-        public const int PostVoteHideThreshold = -6;
         public const bool OnlyAdminsSeePostVoters = false;
         public const int PlanetWarsMinutesToAttackIfNoOption = 2;
         public const int PlanetWarsDropshipsStayForMinutes = 2*60;

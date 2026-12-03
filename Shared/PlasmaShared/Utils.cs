@@ -759,11 +759,6 @@ namespace PlasmaShared
             };
         }
 
-        public static string Description(this Enum e)
-        {
-            var da = (DescriptionAttribute[])(e.GetType().GetField(e.ToString()).GetCustomAttributes(typeof(DescriptionAttribute), false));
-            return da.Length > 0 ? da[0].Description : e.ToString();
-        }
 
 
 
@@ -832,13 +827,6 @@ namespace PlasmaShared
 
 
 
-        public static string StripInvalidLobbyNameChars(string name)
-        {
-            if (String.IsNullOrEmpty(name)) return name;
-            var sb = new StringBuilder();
-            foreach (var c in name.Where(Utils.ValidLobbyNameCharacter)) sb.Append(c);
-            return sb.ToString();
-        }
 
         public static string GetMyInstallID()
         {
