@@ -1,4 +1,4 @@
-using System.Collections.Generic;
+﻿using System.Collections.Generic;
 using System.Threading.Tasks;
 using LobbyClient;
 using ZeroKWeb;
@@ -13,16 +13,18 @@ namespace ZkLobbyServer
     /// disconnects every player (see Zero-K.info/HOSTING.md). Moving it to its own process is
     /// blocked on the website reaching directly into the server's live in-memory state.
     ///
-    /// This interface is the seam for that work. It changes no behaviour - the only implementation
-    /// is <see cref="InProcessLobbyServerApi"/>, which forwards straight to <see cref="ZkLobbyServer"/>.
-    /// Its purpose is to make the coupling explicit:
+    /// **Every member here compiles outside the lobby server**, and that is now enforced rather
+    /// than intended: this file is linked into the .NET 9 port (ZeroKWeb.Core and friends), which
+    /// has no reference to this project, so a member naming a server-side type breaks that build.
     ///
-    ///   - Members declared here are calls that could cross a process boundary as they are, or with
-    ///     a DTO in place of an entity.
-    ///   - Anything still reached through <see cref="InProcess"/> cannot, and is the remaining work.
+    /// The six that did name one - ForceJoinBattle(Battle), GetPlanetBattles, AddBattle,
+    /// RemoveBattle, PlanetWarsPhase and InProcess - moved to
+    /// <see cref="ILobbyServerApiInProcess"/>. They are the remaining Phase 1 work, and they are
+    /// now separated by a compiler rather than by a comment.
     ///
-    /// The goal is for <see cref="InProcess"/> to lose all its callers. Adding one is fine; it just
-    /// means that call has not been designed yet.
+    /// Adding a member here that needs Battle, ServerBattle, PwPhase or ZkLobbyServer will fail
+    /// the port's build. That is the point: it means the call has not been designed yet, and it
+    /// belongs in the other interface until it has been.
     /// </summary>
     public interface ILobbyServerApi
     {
@@ -34,7 +36,6 @@ namespace ZkLobbyServer
         Task GhostSay(Say say, int? battleID = null);
         Task KickFromServer(string kickerName, string kickeeName, string reason);
         Task ForceJoinBattle(string playerName, string battleHost);
-        Task ForceJoinBattle(string player, Battle bat);
         Task SetTopic(string channel, string topic, string author);
         Task RequestJoinPlanet(string name, int planetId, string attackerFaction);
         Task SendSiteToLobbyCommand(string user, SiteToLobbyCommand command);
@@ -62,18 +63,7 @@ namespace ZkLobbyServer
         /// <summary>Number of clients currently connected to the lobby server.</summary>
         int ConnectedUserCount { get; }
 
-        /// <summary>
-        /// Returns live <see cref="Battle"/> objects. Callers only read scalar fields and user
-        /// counts, so this is a DTO away from being remotable.
-        /// </summary>
-        List<Battle> GetPlanetBattles(Planet planet);
 
-        // ---- battle lifecycle -----------------------------------------------------------
-        // ServerBattle is a live server-side object; these stay in-process until battles are
-        // addressed by id rather than by reference.
-
-        Task AddBattle(ServerBattle battle);
-        Task RemoveBattle(Battle battle);
 
         // ---- lobby content lists --------------------------------------------------------
         // Served to the game client and refreshed when the website edits the underlying rows.
@@ -100,10 +90,35 @@ namespace ZkLobbyServer
         /// <summary>False when PlanetWars is offline; callers must handle that.</summary>
         bool IsPlanetWarsMatchMakerRunning { get; }
 
-        /// <summary>Null when the matchmaker is not running.</summary>
-        PwPhase? PlanetWarsPhase { get; }
 
         void AddPlanetWarsAttackOption(Planet planet, int attackerFactionId);
+
+        /// <summary>
+        /// Which half of the turn the matchmaker is in; null when PlanetWars is offline.
+        ///
+        /// This was on the in-process interface only because PwPhase lived in a lobby-server
+        /// file. Moving that enum to PlanetWarsApi.cs, which the port links, is the whole change.
+        /// </summary>
+        PwPhase? PlanetWarsPhase { get; }
+
+        /// <summary>
+        /// The PlanetWars battles on one map. Callers pass <c>planet.Resource.InternalName</c>.
+        ///
+        /// It takes a map name rather than the <c>Planet</c> it used to, because the server did
+        /// nothing with the entity but read that one string off it - through a navigation
+        /// property, on an entity the WEBSITE's DbContext had loaded. In one process that is a
+        /// lazy load; in two it is not possible at all.
+        /// </summary>
+        List<PlanetBattleInfo> GetPlanetBattles(string mapName);
+
+        /// <summary>
+        /// Every PlanetWars battle on the server, in one call.
+        ///
+        /// For the galaxy map, which asks the question once per planet. That loop is
+        /// O(planets x battles) in this process already; as a remote call it would have been one
+        /// round trip per planet.
+        /// </summary>
+        List<PlanetBattleInfo> GetPlanetWarsBattles();
 
         /// <summary>Per-viewer, so attack options render with the right flags. Null when offline.</summary>
         PwMatchCommand GeneratePlanetWarsLobbyCommand(string playerName, string playerFaction);
@@ -116,37 +131,68 @@ namespace ZkLobbyServer
         /// <summary>Used to warn before renaming someone who is mid-battle.</summary>
         bool IsUserInAnyBattle(string userName);
 
+        // ---- tournaments ----------------------------------------------------------------
+        // TourneyController's whole surface, in terms of TourneyBattleInfo rather than the live
+        // TourneyBattle objects. The controller now calls these: its eight LobbyApi.InProcess
+        // uses are gone, and with them the website's last use of the escape hatch.
+
+        /// <summary>Every tournament battle currently on the server.</summary>
+        List<TourneyBattleInfo> GetTourneyBattles();
+
+        /// <summary>One of them, or null when no tournament battle has that id.</summary>
+        TourneyBattleInfo GetTourneyBattle(int battleID);
+
+        /// <summary>
+        /// Creates a tournament battle from a prototype and returns its id.
+        /// The website sends names, not accounts: it has already resolved them.
+        /// </summary>
+        Task<int> CreateTourneyBattle(TourneyPrototypeInfo prototype);
+
+        /// <summary>Removes one. False when it was not there.</summary>
+        Task<bool> RemoveTourneyBattle(int battleID);
+
+        /// <summary>
+        /// Forces a player into a tournament battle, addressed by id.
+        ///
+        /// The general ForceJoinBattle takes a host NAME and finds the first battle with that
+        /// founder, which is not the same question: two battles can share a founder, and the
+        /// tournament console has the id in hand anyway. This is the "a battle id would do"
+        /// note on the in-process overload, done.
+        /// </summary>
+        Task ForceJoinTourneyBattle(string player, int battleID);
+
+        // ---- single sign-on -------------------------------------------------------------
+
+        /// <summary>
+        /// Redeems a lobby session token for the account it was issued to, and invalidates it.
+        /// Returns null when the token is unknown, already used, or null.
+        ///
+        /// This is how a player logged into the game client arrives at the website already
+        /// signed in: ClientConnection puts the token in the server's table at login, the client
+        /// puts it in a URL, and Global.asax redeems it here. Single use, by design - the old
+        /// code called ConcurrentDictionary.TryRemove directly, and this keeps that.
+        ///
+        /// It was the last thing reaching through <see cref="ILobbyServerApiInProcess.InProcess"/>,
+        /// and it was reaching for a raw dictionary. A remote implementation needs a real
+        /// endpoint for this one rather than a wrapper, and it is worth noticing that the token
+        /// is a bearer credential: whatever carries this call has to be as trusted as the table.
+        /// </summary>
+        int? RedeemSessionToken(string token);
+
         // ---- connected users ------------------------------------------------------------
 
         /// <summary>Tells a connected client to join a battle. No-op when the user is offline.</summary>
         Task ConnectPlayerToBattle(string userName, int battleID);
 
-        // ---- not modelled yet -----------------------------------------------------------
+        // ---- nothing left ---------------------------------------------------------------
         //
-        // TourneyController is a tournament admin console over live server objects: it lists
-        // TourneyBattle instances, creates them from a TourneyPrototype, reads their Debriefings
-        // and Prototype.TeamPlayers, and the Razor view renders those objects directly.
+        // This interface is now the website's whole lobby-server surface. ILobbyServerApiInProcess
+        // still exists and the lobby server still implements it, but no caller in Zero-K.info
+        // names any of its members - including InProcess itself.
         //
-        // Remoting it needs a tournament API rather than a translation: DTOs for battle,
-        // prototype and debriefing, a create/remove/force-join contract, and the view rewritten
-        // against the DTOs. That is the last thing standing between this interface and an
-        // out-of-process lobby server, and it is deliberately not bodged onto the interface -
-        // returning ServerBattle or TourneyBattle from here would break the promise that
-        // everything above can cross a process boundary.
+        // Nothing is bodged onto this interface to get there: every member above compiles in a
+        // project with no reference to ZkLobbyServer, and the port's build is what enforces it.
 
-        // ---- escape hatch ---------------------------------------------------------------
-
-        /// <summary>
-        /// The server itself, for the calls that still need its live object graph: the battle
-        /// dictionary, connected users, the PlanetWars matchmaker, channel and list managers,
-        /// and the lobby session tokens used for website single sign-on.
-        ///
-        /// Null when the lobby server is not running. Every use is a call that still has to be
-        /// designed before the server can move out of the web process; count them with:
-        ///
-        ///     grep -rn "LobbyApi.InProcess" Zero-K.info/
-        /// </summary>
-        ZkLobbyServer InProcess { get; }
     }
 
     /// <summary>Aggregate battle counts, so the website does not need the live battle list.</summary>

@@ -1,4 +1,4 @@
-using System.Collections.Generic;
+﻿using System.Collections.Generic;
 using System.Threading.Tasks;
 using LobbyClient;
 using System.Linq;
@@ -13,7 +13,7 @@ namespace ZkLobbyServer
     /// forwarding - it exists so callers depend on the interface rather than on the server object,
     /// which is what makes a future out-of-process implementation a drop-in.
     /// </summary>
-    public class InProcessLobbyServerApi : ILobbyServerApi
+    public class InProcessLobbyServerApi : ILobbyServerApiInProcess
     {
         readonly ZkLobbyServer server;
 
@@ -68,9 +68,107 @@ namespace ZkLobbyServer
 
         public List<Battle> GetPlanetBattles(Planet planet) => server.GetPlanetBattles(planet);
 
+        public List<PlanetBattleInfo> GetPlanetBattles(string mapName) =>
+            server.GetPlanetWarsBattles().Where(x => x.MapName == mapName).Select(Describe).ToList();
+
+        public int? RedeemSessionToken(string token)
+        {
+            // ConcurrentDictionary.TryRemove throws on a null key, and the token arrives from a
+            // query string.
+            if (string.IsNullOrEmpty(token)) return null;
+            int accountID;
+            return server.SessionTokens.TryRemove(token, out accountID) ? (int?)accountID : null;
+        }
+
+        public List<PlanetBattleInfo> GetPlanetWarsBattles() =>
+            server.GetPlanetWarsBattles().Select(Describe).ToList();
+
+        /// <summary>
+        /// The live battle reduced to what the website reads. Same filter the server's own
+        /// GetPlanetBattles(Planet) applies - it compares MapName to planet.Resource.InternalName
+        /// - with the difference that the caller now reads that property instead of the server.
+        /// </summary>
+        private static PlanetBattleInfo Describe(Battle b) => new PlanetBattleInfo()
+        {
+            BattleID = b.BattleID,
+            MapName = b.MapName,
+            IsInGame = b.IsInGame,
+            UserCount = b.Users.Count,
+        };
+
         public Task AddBattle(ServerBattle battle) => server.AddBattle(battle);
 
         public Task RemoveBattle(Battle battle) => server.RemoveBattle(battle);
+
+        // ---- tournaments ----------------------------------------------------------------
+        //
+        // The only place in this class that converts rather than forwards. Everything else
+        // hands a live object straight through; these map TourneyBattle onto TourneyBattleInfo,
+        // which is what lets the calls leave the process. The mapping is the interesting part of
+        // the tournament API - the rest of it is the same three operations TourneyController
+        // already performs through InProcess.
+
+        public List<TourneyBattleInfo> GetTourneyBattles() =>
+            server.Battles.Values.Where(x => x != null).OfType<TourneyBattle>().Select(Describe).ToList();
+
+        public TourneyBattleInfo GetTourneyBattle(int battleID)
+        {
+            server.Battles.TryGetValue(battleID, out var battle);
+            return battle is TourneyBattle tourney ? Describe(tourney) : null;
+        }
+
+        public async Task<int> CreateTourneyBattle(TourneyPrototypeInfo prototype)
+        {
+            var battle = new TourneyBattle(server, new TourneyBattle.TourneyPrototype
+            {
+                Title = prototype.Title,
+                FounderName = prototype.FounderName,
+                TeamPlayers = prototype.TeamPlayers,
+                ModOptions = prototype.ModOptions,
+                MapOptions = prototype.MapOptions,
+            });
+            await AddBattle(battle);
+            return battle.BattleID;
+        }
+
+        public async Task<bool> RemoveTourneyBattle(int battleID)
+        {
+            server.Battles.TryGetValue(battleID, out var battle);
+            if (!(battle is TourneyBattle)) return false;
+            await server.RemoveBattle(battle);
+            return true;
+        }
+
+        public async Task ForceJoinTourneyBattle(string player, int battleID)
+        {
+            server.Battles.TryGetValue(battleID, out var battle);
+            if (battle is TourneyBattle) await server.ForceJoinBattle(player, battle);
+        }
+
+        /// <summary>
+        /// A live tournament battle as data. Users and Debriefings are copied rather than
+        /// shared: the originals keep changing on the server, and a caller in another process
+        /// would receive a snapshot, so a caller in this one should see the same thing.
+        /// </summary>
+        private static TourneyBattleInfo Describe(TourneyBattle battle) => new TourneyBattleInfo
+        {
+            BattleID = battle.BattleID,
+            Title = battle.Title,
+            FounderName = battle.FounderName,
+            MaxPlayers = battle.MaxPlayers,
+            SpectatorCount = battle.SpectatorCount,
+            NonSpectatorCount = battle.NonSpectatorPlayerCount,
+            Users = new Dictionary<string, UserBattleStatus>(battle.Users),
+            Debriefings = new List<BattleDebriefing>(battle.Debriefings),
+            Prototype = battle.Prototype == null ? new TourneyPrototypeInfo() : new TourneyPrototypeInfo
+            {
+                Title = battle.Prototype.Title,
+                FounderName = battle.Prototype.FounderName,
+                TeamPlayers = battle.Prototype.TeamPlayers,
+                ModOptions = battle.Prototype.ModOptions,
+                MapOptions = battle.Prototype.MapOptions,
+            },
+        };
 
         public NewsList GetCurrentNewsList() => server.NewsListManager.GetCurrentNewsList();
 

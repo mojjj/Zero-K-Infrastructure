@@ -742,8 +742,8 @@ that has to be decided or built.
 
 | controller | blocked on | kind |
 |---|---|---|
-| `Battles`, `Tourney`, `Users` | `ZkLobbyServer` / `Global.LobbyApi` - `ReplayStorage`, live `TourneyBattle` objects cast and mutated, and the lobby API itself | **Phase 1's coupling**, reached from Phase 3 |
-| `PlanetwarsAdmin` | `PlanetwarsEventCreator`, `Utils.Shuffle`, `Database.CommandTimeout` | ordinary porting; its `EntityFramework.Extensions` blocker is **solved** below |
+| `Battles`, `Tourney`, `Users` | `ZkLobbyServer` types that stayed in-process: `ReplayStorage`, live `TourneyBattle` objects cast and mutated | **Phase 1's remaining coupling**. `PlanetwarsAdmin` was here too until the seam was split |
+| ~~`PlanetwarsAdmin`~~ | **links** - it was Phase 1's problem, and the seam split solved it |
 | `Clans`, `Maps`, and the two News controllers | `HttpPostedFileBase` | file upload; ASP.NET Core binds `IFormFile` |
 | `Maps` | `AutoRegistrator`, `ZkData.UnitSyncLib` | native interop with unitsync |
 | `Home` | `DotNetOpenAuth` | .NET Framework only, project discontinued |
@@ -790,6 +790,52 @@ deletes planets. `ZeroKWeb.Render` now runs both operations inside a transaction
 back: that the row count matches the query, that the rows really changed, that a `null`
 assignment lands, and that the fixture is untouched afterwards.
 
+### Phase 1's seam cannot cross a process boundary yet, and that is measurable now
+
+`PlanetwarsAdminController` looked like ordinary porting: three blockers, two of them a file
+move and a call-site edit. The third, `PlanetwarsEventCreator`, calls `Global.LobbyApi` - so
+that controller joins `Battles`, `Tourney` and `Users`. **Four of the nine remaining
+controllers wait on the lobby-server split.**
+
+Trying to link the seam itself makes the shape of that work concrete. `ILobbyServerApi` was
+introduced in Phase 1 precisely so the coupling could cross a process boundary, and it does
+not compile on .NET 9 on its own:
+
+    ForceJoinBattle(string player, Battle bat)
+    List<Battle> GetPlanetBattles(Planet planet)
+    Task AddBattle(ServerBattle battle)
+    Task RemoveBattle(Battle battle)
+    PwPhase? PlanetWarsPhase { get; }
+
+`ServerBattle` is a live server-side object, and the interface says so in a comment beside
+those members - "these stay in-process until battles are modelled". What is new is the
+consequence: **the port cannot even declare `Global.LobbyApi`**, because its type does not
+exist outside the lobby server. Not one call, the type itself.
+
+**That split is now done, and the seam compiles on .NET 9.**
+
+`ILobbyServerApi` keeps the members that already cross a process boundary, and it is **linked
+into the port** - which has no reference to `ZkLobbyServer`, so a member naming a server-side
+type breaks that build. The promise the interface has carried in a comment since Phase 1 is
+now checked by a compiler.
+
+`ILobbyServerApiInProcess` takes the six that cannot, and enumerates the remaining Phase 1
+work with what each one needs:
+
+    ForceJoinBattle(string, Battle)  a battle id would do
+    GetPlanetBattles(Planet)         "a DTO away from being remotable", per its old note
+    AddBattle(ServerBattle)          battles addressed by id rather than by reference
+    RemoveBattle(Battle)             the same
+    PlanetWarsPhase                  PwPhase is a server enum; a DTO or a string
+    InProcess                        the escape hatch, and the real measure of progress
+
+Nothing else changed: `InProcessLobbyServerApi` implements the derived interface and
+`Global.LobbyApi` is typed as it, so every existing call site compiles exactly as before.
+
+The port's `Global` can now declare `LobbyApi`, typed as the crossable half, answering null -
+which is what the real one answers when no lobby server is running, and what
+`PlanetwarsEventCreator` already guards for before every notification it sends.
+
 ### The next structural blocker is unobtrusive AJAX
 
 `ModsController` links, but `Mods/GameModesIndex.cshtml` still does not compile, and what it
@@ -798,6 +844,72 @@ AJAX helpers and the site's grid built on them. ASP.NET Core removed that surfac
 
 **19 views use it.** Like child actions, it is a rewrite rather than a shim, and like child
 actions the rewrite cannot be shared with the MVC 5 build.
+
+### The split paid for itself immediately
+
+`PlanetwarsAdminController` links. It was the controller that turned out to be Phase 1's
+problem two commits ago, and splitting the interface was exactly what it needed: the port can
+declare `Global.LobbyApi` as the crossable half, `PlanetwarsEventCreator` compiles against it,
+and the controller follows.
+
+Four more helpers were needed on the way - `PrintFactionTreaty`, `PrintPlanet`,
+`PrintRoleType`, `PrintStructureType` - along with `Global.UrlHelper()`, which MVC 5 built
+from the ambient request and ASP.NET Core builds from an `ActionContext` through a factory.
+The call shape is identical either side; only the construction differs.
+
+    compiles                 52 -> 54
+
+One thing was deliberately *not* carried over. `PrintStructureType` calls `Global.UrlHelper()`
+and never uses the result; the port's version does not, because calling into request state for
+a value nobody reads is a cost with no behaviour attached. Every other oddity was transcribed
+as found, including a `</span>` that closes nothing in `PrintFactionTreaty`.
+
+### The tournament API exists
+
+The six members that stayed in-process are only half the Phase 1 story; the other half is
+`TourneyController`'s eight `LobbyApi.InProcess` uses, which the plan called "a real tournament
+API with DTOs plus a rewritten Razor view" and estimated in months.
+
+Measured, those eight uses are **three operations**: list the tournament battles, get one by
+id, create one from a prototype. A fourth, remove, is in the view's links.
+
+`ZkLobbyServer/TourneyApi.cs` is the data they need. **Every member is a primitive or a
+LobbyClient protocol type** - `UserBattleStatus` and `BattleDebriefing` already travel between
+the lobby server and the game client, so they travel to a website in another process too. The
+four methods are declared on the **crossable** interface, which means the port's build enforces
+that they stay crossable.
+
+Two decisions inside it are worth naming:
+
+- **The field names are the ones the view already reads** - `BattleID`, `Title`, `FounderName`,
+  `MaxPlayers`, `Users`, `Debriefings`, `Prototype`, and the two counts. A controller handing
+  `TourneyIndex.cshtml` this type instead of the live one needs no change to the view. Nothing
+  here can compile a Razor view, so a rewrite could not be verified; matching the names avoids
+  needing one. **That last sentence was wrong, and the section below measures it instead.**
+- **`Describe` copies `Users` and `Debriefings` rather than sharing them.** A caller in another
+  process would receive a snapshot, so a caller in this one sees the same thing - otherwise the
+  in-process implementation would quietly support aliasing that the remote one never could.
+
+`TourneyController` still has its eight `InProcess` uses. Moving it onto the API is a
+controller rewrite, which is verifiable here, and is the next step rather than this one.
+
+Nothing in CI compiled .NET Framework. `tools/build-website.sh` existed and was run by hand;
+the Windows job that would have covered it sits queued forever on this fork.
+
+It runs in `test_database.yml` now, where the mono image is already warm. It builds **eight
+projects** - the website, `ZkLobbyServer`, `ZkData`, `PlasmaShared`, `LobbyClient`,
+`PlasmaDownloader`, `MonoTorrent`, `AutoRegistrator` - which matters because this port edits
+production C# in both directions. A `GlobalConst` member moved into the portable half, a call
+site moved onto a compat helper, an interface split in two: each of those has to compile on
+.NET Framework *and* .NET 9, and until now only one side was checked automatically.
+
+Verified to fail rather than merely to pass: breaking `ILobbyServerApiInProcess` on purpose
+exits 1. A build check that cannot fail is the same class of mistake as a report that cannot
+report, and this file has two of those already.
+
+It still does not compile Razor views - mono ships no `aspnet_compiler.exe`. That gap is
+covered as far as it can be by the view inventory in the other workflow, and not at all
+beyond it.
 
 ## A defect the port found
 
@@ -881,12 +993,12 @@ Of 116 views under `Zero-K.info/Views`:
 
 | | |
 |---|---|
-| **51** | compile against ASP.NET Core today |
+| **54** | compile against ASP.NET Core today |
 | **24** | name a type from the unported web project; blocked on it whatever else is also wrong |
 | **9** | Razor itself rejects: eight use `@helper`, removed in ASP.NET Core, and `Forum/Thread.cshtml` puts C# in a tag helper's attribute area |
-| **32** | something else missing |
+| **30** | something else missing |
 
-**Read the 51 carefully: it is not the 37 first reported.** The first version of this report said 37, and 37
+**Read the 54 carefully: it is not the 37 first reported.** The first version of this report said 37, and 37
 was wrong - see below. What is true is that the *view-language* work is small: nine files
 use a Razor construct that no longer exists. The rest is API surface, and most of it belongs
 to the web project rather than to the views.
@@ -1160,3 +1272,181 @@ test.
 4. Only then does `ZkData` target .NET 9, which is what unblocks the rest of Phase 3.
 
 Steps 1 and 2 cannot be verified without a database. Step 3 is compile-checkable.
+
+## TourneyController on the tournament API: `LobbyApi.InProcess` reaches zero
+
+The eight uses, and what each became:
+
+| was | now |
+| --- | --- |
+| `InProcess.Battles.Values.OfType<TourneyBattle>()` x4 | `GetTourneyBattles()` |
+| `InProcess.Battles.Get(id)` then `RemoveBattle` | `RemoveTourneyBattle(id)` |
+| `InProcess.Battles.Get(id) as TourneyBattle` | `GetTourneyBattle(id)` |
+| `new TourneyBattle(InProcess, prototype)` + `AddBattle` x2 | `CreateTourneyBattle(prototype)` |
+| `ForceJoinBattle(p, bat)` x2 | `ForceJoinTourneyBattle(p, id)` |
+
+`TourneyModel.Battles` changed from `List<TourneyBattle>` to `List<TourneyBattleInfo>`.
+
+One member was added to the crossable interface to finish this:
+
+```csharp
+Task ForceJoinTourneyBattle(string player, int battleID);
+```
+
+The general `ForceJoinBattle` takes a host **name** and picks the first battle with that
+founder. That is a different question - two battles can share a founder - and the tournament
+console has the id in hand. This is the "a battle id would do" note on the in-process overload,
+done.
+
+### The website no longer uses the escape hatch
+
+```
+$ grep -rn "LobbyApi.InProcess" Zero-K.info/
+$
+```
+
+Three members of `ILobbyServerApiInProcess` - `AddBattle`, `RemoveBattle` and
+`ForceJoinBattle(string, Battle)` - now have no website callers either. They stay declared
+because the lobby server itself implements and uses them; what changed is who calls them.
+
+What is left of the seam is PlanetWars, and only PlanetWars:
+
+| member | callers |
+| --- | --- |
+| `GetPlanetBattles(Planet)` | `PlanetwarsController` x4, `LobbyController`, `Planet.cshtml`, `Galaxy.cshtml` |
+| `PlanetWarsPhase` | `Planet.cshtml` |
+
+Unlike the tournament console, two of those callers are **views**, so the DTO has to carry what
+`Planet.cshtml` and `Galaxy.cshtml` read off a live `Battle` - `Users.Count` and `IsInGame` -
+not just what the controllers read.
+
+### A correction: the view was checkable, and it was checked
+
+The `TourneyApi.cs` commit asserted that nothing in this repository can compile a Razor view,
+so matching the field names to what `TourneyIndex.cshtml` reads could not be verified. That is
+true of `tools/build-website.sh` - mono ships no `aspnet_compiler.exe` - but **`ZeroKWeb.Core`
+compiles views with the Razor source generator, which is the whole point of that project.** The
+assertion was about the wrong build.
+
+`TourneyController.cs` is now linked into `ZeroKWeb.Core`, so the check is real. With no views
+in the batch the controller compiles with zero errors. With `TourneyIndex.cshtml` alone in the
+batch:
+
+```
+TourneyIndex.cshtml(106,23): error CS1061: ... does not contain a definition for 'MultiSelectFor'
+TourneyIndex.cshtml(112,23): error CS1061: ... does not contain a definition for 'MultiSelectFor'
+```
+
+Two errors, both the same helper, and **none** from the nine members the view reads off
+`TourneyBattleInfo`. `MultiSelectFor` lives in `AppCode/HtmlHelperExtensions.cs:806` - the
+unported half - and has nothing to do with this change.
+
+The inventory reclassifies accordingly:
+
+```
+-waiting-on-controllers   Tourney/TourneyIndex.cshtml  [CS0234]
++waiting-on-controllers   Tourney/TourneyIndex.cshtml  [CS1061]
+```
+
+Same bucket, different blocker: it was failing on the controller type not existing, which is
+exactly the masking this document keeps running into - one declaration error, and everything
+behind it reports nothing. The totals are unchanged at 54 of 116.
+
+## The PlanetWars DTO, and a correction to the previous entry
+
+### `LobbyApi.InProcess` had not reached zero
+
+The previous entry, and PR #64, said the website's last use of the escape hatch was gone.
+**That was wrong.** There was a ninth, in `Global.asax.cs`:
+
+```csharp
+if (Global.LobbyApi?.InProcess?.SessionTokens.TryRemove(request[...], out id) == true)
+```
+
+The grep this project had been counting with was `grep -rn "LobbyApi.InProcess"`, and `.` in a
+basic regex matches any character, so `LobbyApi?.InProcess` should have matched it - but the
+literal text is `LobbyApi?.InProcess`, and `LobbyApi.InProcess` does not appear in it at all.
+The null-conditional put a character between the two halves the pattern expected to be adjacent.
+
+A grep was the wrong instrument. What found it in one build was **declaring the narrow type**:
+
+```csharp
+-public static ZkLobbyServer.ILobbyServerApiInProcess LobbyApi { get; private set; }
++public static ZkLobbyServer.ILobbyServerApi LobbyApi { get; private set; }
+```
+
+The object behind it is still an `InProcessLobbyServerApi` and the server still runs in the same
+process. What changed is that the website can no longer tell, and reaching for the live graph is
+now a compile error in the Framework build too - not only in the port, which never saw these
+call sites because it does not link these files.
+
+That use was the website's **single sign-on**: `ClientConnection` puts a token in the server's
+table at login, the game client puts it in a URL, and `Global.asax` redeemed it by removing it
+from a `ConcurrentDictionary` it had reached into. It is now:
+
+```csharp
+int? RedeemSessionToken(string token);
+```
+
+Single use, as `TryRemove` was. The null guard is new and necessary: the token arrives from a
+query string, and `ConcurrentDictionary.TryRemove` throws on a null key.
+
+This is worth naming as a security-relevant member rather than just a crossable one. The token
+is a bearer credential; a remote implementation has to be as trusted as the table it reads.
+
+### The battles
+
+Across all nine PlanetWars call sites, the surface of a live `Battle` turned out to be two
+members: `IsInGame`, and `Users.Count`. Nothing reads a name, a status, a rank or a map option.
+So `PlanetBattleInfo` carries `UserCount` rather than the collection - shipping a dictionary of
+`UserBattleStatus` per battle to answer `.Count` is payload nobody reads.
+
+`GetPlanetBattles(Planet)` became `GetPlanetBattles(string mapName)`. The server did nothing
+with the entity but read `planet.Resource.InternalName` off it - **a navigation property, on an
+entity the website's DbContext had loaded.** In one process that is a lazy load. In two it is
+not possible at all, and no DTO of `Battle` would have fixed it; the argument was the problem.
+
+A second call was added for the galaxy map:
+
+```csharp
+List<PlanetBattleInfo> GetPlanetWarsBattles();
+```
+
+`Galaxy.cshtml` called `GetPlanetBattles(p)` inside `@foreach (var p in Model.Planets)`, and the
+server's implementation walks the whole battle list per call. That is O(planets x battles) in
+this process already; as a remote call it would have been one round trip per planet. The call is
+now hoisted above the loop and the per-planet line filters the result.
+
+### `PwPhase` never needed a DTO
+
+It is an enum with two constants and no dependencies. It was non-crossable purely because of
+where its *file* was - `SpringieInterface/PlanetWarsMatchMakerState.cs`, beside server types.
+Moving it to `PlanetWarsApi.cs`, which the port links, is the entire change. The namespace is
+unchanged, so `Planet.cshtml` still reads `ZeroKWeb.PwPhase.AttackCollect` untouched.
+
+### What the view build shows
+
+Both PlanetWars views compile further than before, and the edited lines bind:
+
+```
+-waiting-on-controllers   Planetwars/Planet.cshtml  [CS0117 CS0234 CS1061 CS1929]
++other                    Planetwars/Planet.cshtml  [CS0117 CS1061 CS1929]
+-other                    Planetwars/Galaxy.cshtml  [CS1061 CS1929]
++other                    Planetwars/Galaxy.cshtml  [CS1929]
+```
+
+`Planet.cshtml` lost its CS0234 - that was `ZeroKWeb.PwPhase` not existing in the port - and
+`Galaxy.cshtml` lost its CS1061, which was `GetPlanetBattles` not being on the interface the
+shim returns. Neither view reports anything at a line this change touched. What is left in both
+is pre-existing and unrelated: `Html.Action`, `GlobalConst.DropshipsForFullWarpIPGain`,
+`GlobalConst.SelfDestructRefund`, `PrintStructureState`, `ZkDataContext.CurrentAccount`.
+
+Totals: `compiles` unchanged at 54 of 116, `waiting-on-controllers` 23 -> 22, `other` 30 -> 31.
+
+### A build gotcha worth recording
+
+`tools/build-website.sh` copies the tree with `git ls-files`, so **a new file that has not been
+`git add`ed does not exist as far as that build is concerned.** `PlanetWarsApi.cs` compiled
+locally and failed in the container with `CS2001: Source file could not be found`, which reads
+like a csproj error and is not one.
+
