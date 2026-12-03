@@ -1,4 +1,4 @@
-# Hosting notes for Zero-K.info
+﻿# Hosting notes for Zero-K.info
 
 ## Why this file exists
 
@@ -102,6 +102,125 @@ before touching any of them:
   a `ChannelFactory<IMissionService>` against `GlobalConst.BaseSiteUrl +
   "/MissionService.svc"`. Removing it breaks the mission editor.
 
+## Phase 2, measured
+
+The modernization plan describes Phase 2 as "remove dead ends - 3 WebForms pages,
+LINQ-to-SQL remnant, WCF". Two of those three are not what they sound like.
+
+**The WebForms pages were not in the live site.** There are no `.aspx`, `.ashx` or `.asmx`
+files under `Zero-K.info` at all. The ones the plan counted were in `PlanetWars.old/` and
+`PlanetWars/` - two trees last touched in **2010**, carrying their own `PlanetWars2.sln`,
+in neither `Zero-K.sln` nor referenced by any tracked file outside themselves. 470 files,
+6 MB, now deleted; git keeps them if anyone wants them back. The only WebForms left in the
+live site were two `using System.Web.UI` lines that use nothing, already marked as dead
+usings by the .NET 9 port.
+
+**Five more trees were dead the same way, and are gone too (2026-09-24).** `PlanetWars.old`
+was found by reading the plan's own list; these were found by asking which projects in the
+repository no solution contains, and then which of those anything actually uses. 256 files,
+about 31,600 lines:
+
+| tree | files | last real change | what referenced it |
+|---|---|---|---|
+| `ModelBase` (with `ModToXml`, `UnitImporter`) | 108 | 2015 | one `.gitignore` line |
+| `LuaAdmin` (with `LuaSharp`, `LuaWrap`, `LuaManagerLib`) | 102 | 2012 | nothing |
+| `ModStats` | 27 | 2012 | nothing |
+| `NightWatch` | 14 | 2016 | a commented-out `using` in `Fixer`, and a 2012 publish manifest |
+| `SpringAccountReader` | 3 | 2011 | nothing |
+
+Two strays went with them: `MissionEditor2.csproj`, a second project file sitting beside the
+`MissionEditor.csproj` the solution actually builds and referenced by nothing, and
+`Zero-K.info/asp.net.Publish.xml`, a Visual Studio 2010 FTP publish history listing files as
+they stood in 2012. That last one carried a production FTP URL and user name - no password,
+`savePWD` was false - and nothing reads it.
+
+**The test was "what uses it", not "how old is it".** Ages here are misleading on their own:
+every one of these trees has a 2022 or 2023 commit from a repository-wide change, which is why
+they look alive in a log. `NightWatch` is the one worth naming, because it had the most signs of
+former life and none of them were uses - a `using` behind a `//`, and a filename in a manifest
+nothing reads.
+
+**The LINQ-to-SQL remnant is vocabulary, not a dependency.** `InsertOnSubmit`,
+`DeleteOnSubmit` and friends appear 185 times across 44 files - and they are extension
+methods over EF6, defined in `ZkData/DbExtensions.cs`, with a twin in `ZkData.Core` for
+the port. Nothing links LINQ to SQL. Renaming 185 call sites would change no behaviour and
+risk a typo in each one; it is cosmetic debt and is left alone deliberately.
+
+**WCF is the real item**, and it splits in two:
+
+- `MissionService.svc` - **there is now a JSON endpoint beside it**, `/MissionService`,
+  built the same way `/ContentService` is: request and response classes dispatched by name
+  through `CommandJsonSerializer`. It does not reimplement anything - `MissionService.svc.cs`
+  stays the one implementation and the JSON layer is an envelope over it, because two copies
+  of an operation that deletes other people's missions is not a thing to have while both
+  endpoints are live.
+
+  The contract is unchanged: `Mission` is `[DataContract]` and Json.NET honours that, so the
+  same fields cross as under WCF. One deliberate difference - WCF turned an
+  `ApplicationException` into a fault the channel rethrew, and there is no such machinery
+  here, so the message comes back in an `Error` field.
+
+  **`MissionEditor` now uses `/MissionService`.** `MissionServiceJsonClient` implements the
+  same `IMissionService` the WCF channel did, so nothing calling it changed; it converts the
+  `Error` field back into the exception those callers are written around, and keeps the
+  one-hour timeout the WCF binding had, because a mission upload is a whole game archive and
+  HttpClient defaults to 100 seconds.
+
+  The `.svc` is still hosted, for editors already installed - ClickOnce updates them when a
+  user next launches the editor, not when the site deploys, so removing it earlier breaks
+  publishing for anyone who has not opened it since.
+
+  **It now says who is still calling it.** Every WCF operation writes a line to `LogEntries`
+  (14 days, visible at `Admin/TraceLogs`), and `SendMission` includes the caller's editor
+  version:
+
+      MissionService.svc (deprecated WCF endpoint): SendMission by someone, mission editor 1.2.3.4
+
+  So the question "has everyone updated?" is answerable from the site's own data:
+
+  ```sql
+  -- anyone still on the WCF endpoint in the last fortnight?
+  SELECT Message FROM LogEntries
+   WHERE Message LIKE 'MissionService.svc (deprecated%' ORDER BY Time DESC;
+
+  -- which editor versions have published at all, either way
+  SELECT MissionEditorVersion, COUNT(*), MAX(ModifiedTime)
+    FROM Missions GROUP BY MissionEditorVersion ORDER BY 3 DESC;
+  ```
+
+  When the first query comes back empty for a while, `MissionService.svc`,
+  `MissionService.svc.cs`'s `MissionService` class and `IMissionService`'s WCF attributes can
+  go in one commit - the operations live in `MissionServiceLogic`, which the JSON endpoint
+  uses and which stays.
+
+  This is the difference between this endpoint and `ContentService.svc`: that one serves
+  clients the repository cannot see, so it needs production access logs; this one reports
+  itself.
+- `ContentService.svc` - obsolete and uncalled from this repository: every caller here goes
+  through `IContentServiceClient` to `/ContentService`, and inside the website `Global.cs`
+  overrides that to run the implementation in-process. It is hosted purely for clients
+  deployed before the JSON endpoint existed.
+
+  This used to say it **could not be retired from the evidence available here**, because
+  the decision needed production access logs. It does not any more: **all 14 operations
+  now report their callers**, by user agent and address, plus the login and API version
+  where the operation carries one. The same `LogEntries` that answers the question for
+  `MissionService.svc` answers it for this one.
+
+  **It counts rather than logs, and the difference is the point.**
+  `ZkServerTraceListener` turns every trace into its own `ZkDataContext` and one insert.
+  Publishing a mission is rare, so `MissionService.svc` can afford a line per call;
+  `DownloadFile` and `GetResourceData` are whatever a fleet of outdated lobbies asks for,
+  and a line per call would put a database write on a path that has none today. So the
+  first call from each operation and user agent reports immediately - no line means no
+  caller, which is what the retirement turns on - and after that one line an hour carries
+  the count. `Zero-K.info/AppCode/LegacyCallReporter.cs` holds that, clock-injected, with
+  ten tests in `Tests.Portable` and both failure directions covered: reporting per call,
+  and losing calls so a busy endpoint looks idle.
+
+  What it still needs is **time**, not evidence. Nothing can be concluded until the
+  instrumented build has been deployed and watched.
+
 **Porting note.** Server-side WCF hosting has no in-box successor on .NET 9. The two
 `.svc` endpoints are therefore a hard constraint on the port: either host them with
 CoreWCF, or re-expose their operations as JSON endpoints and ship updated clients
@@ -167,7 +286,13 @@ What this does **not** mean is that the server can move out today. Still in the 
   lobby server in its own process exactly as before. Set, and it starts none and talks to
   `LobbyApiUrl` with `LobbyApiSecret`. A URL without a secret **refuses to start** rather
   than falling back, because falling back means two lobby servers against one database.
-  `ZkLobbyServer.Standalone` is the other end.
+  `ZkLobbyServer.Standalone` is the other end. It is also the only Exe/net48/SDK-style
+  project in `Zero-K.sln`, which made it the first here to meet all three conditions of
+  the SDK's RuntimeIdentifier inference and so **broke the Windows solution build** -
+  restore and compile were choosing different RIDs. Its csproj now says `PlatformTarget`
+  out loud and carries the explanation. Nothing in this fork could have caught it: the
+  inference only fires on a Windows host, and `tools/build-website.sh` is mono on Linux
+  building one project rather than the solution.
 - ~~The reverse dependency.~~ **Moved.** The event feed's formatting is now
   `ZkData/ZkHtmlFormat.cs` and `ZkData/PlanetwarsEventFormatter.cs`, one implementation that
   both halves call. It used to be two near-verbatim copies - the website's and the port's -

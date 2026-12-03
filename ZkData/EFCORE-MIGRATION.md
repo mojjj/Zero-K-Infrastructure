@@ -3999,3 +3999,124 @@ Positive control: removing the expiry check fails exactly the two expiry tests a
 The game client passes the token in a **query string**, which is where URLs end up in history,
 referer headers and proxy logs. Expiry bounds how long a leaked one is worth having; moving it out
 of the URL changes a shipped client and remains a decision rather than a port task.
+
+## Phase 2: /MissionService, in JSON
+
+Server-side WCF has no in-box successor on .NET 9, which is why the plan's "remove WCF" step
+could not be carried out as written. `MissionService.svc` is now the half that can move: both its
+implementation and its only client are in this repository, so nothing waits on a deployment
+nobody controls.
+
+`/MissionService` is built exactly like `/ContentService` - request and response classes
+dispatched by name through `CommandJsonSerializer`. A second convention for the same job would
+have been worse than either.
+
+**It reimplements nothing.** `MissionService.svc.cs` stays the one implementation - authorisation,
+uniqueness checks, script rewriting - and the JSON layer is an envelope over it. Two copies of an
+operation that deletes other people's missions is not a thing to have while both endpoints are
+live.
+
+**The contract did not change, only the envelope.** `Mission` is `[DataContract]` with explicit
+`[DataMember]` fields and Json.NET honours that, so the same fields cross as under WCF - the
+entity's navigations were not among them then and are not now. `MissionSlot` is `[Serializable]`
+with public fields only, which both serialisers treat alike.
+
+That is asserted rather than assumed, field by field for the slot: a dropped one is a slot that
+loses its team or its AI, and that gets noticed weeks later by whoever opens the mission again.
+
+**One deliberate difference.** WCF turned an `ApplicationException` into a fault the channel
+rethrew on the client; there is no such machinery here, so the message comes back in an `Error`
+field. The responses carry it rather than relying on a status code, so a caller that forgets to
+look gets a null mission rather than a silent success.
+
+### A discovery rule that does not reach here
+
+The messages are **listed**, not discovered. `Utils.GetAllTypesWithAttribute` scans the
+attribute's own assembly plus the entry, executing and calling ones - which is why
+`/ContentService`'s messages work without being listed: they live in PlasmaShared, where the
+attribute is. These cannot live there, because they carry `Mission` and PlasmaShared is built
+before ZkData.
+
+The first version put them in ZkData and relied on the scan, and every message failed with
+`Invalid json type`. That is a good failure - loud, immediate, and nothing moved at all - but it
+is worth knowing that the rule does not do what the existing code makes it look like it does.
+
+### What is left
+
+`MissionEditor` still builds a `ChannelFactory<IMissionService>` against the `.svc`. Pointing it
+at `/MissionService` is the next step and is what actually lets the WCF endpoint go.
+`ContentService.svc` is a different problem: it is uncalled from this repository but exists for
+clients deployed before the JSON endpoint, so retiring it needs production access logs.
+
+## Phase 2: the mission editor stops needing WCF
+
+`MissionServiceJsonClient` implements the same `IMissionService` the `ChannelFactory` handed out,
+so the editor's callers did not change at all - `MissionServiceClientFactory.MakeClient()` returns
+this instead of a channel and that is the whole edit in the editor.
+
+**It lives in ZkData, not in the editor.** The editor is WPF and is built only by the Windows CI
+job; ZkData is built by the mono check and is reachable from Tests.Database. Putting the logic
+there is the difference between it being compile-checked and tested on every pull request and
+being neither.
+
+**Failures are exceptions again.** The endpoint reports them in an `Error` field because HTTP has
+no fault machinery, but the editor's callers are written around a channel that threw and show
+`e.Message` in a message box. Converting it back here keeps that true; doing it in the callers
+would have meant editing each one and getting it wrong in the one nobody tested.
+
+**The timeout is an hour, matching the WCF binding.** HttpClient defaults to 100 seconds, which
+would have turned a large mission into a timeout where the channel it replaces succeeded - and the
+editor would have reported it as a failed upload with no clue why.
+
+### Two things the tests found
+
+Writing the tests against a stubbed endpoint turned up both:
+
+- **A malformed body escaped as serializer jargon.** `DeserializeLine` throws its own exception
+  for a body it cannot place, before the client's own check - so the message the editor would put
+  in front of someone trying to publish a mission was about json types. Both failures now report
+  the same way: the endpoint did not answer what was asked for, and here is what it said.
+- **The client checks it got the response the operation asked for.** That was already true and the
+  first version of the test did not know it - a stub answering one canned type for every request
+  failed, correctly.
+
+### What is left of WCF
+
+`MissionService.svc` is still hosted, for editors already installed, and can go once enough have
+updated. That is a decision about a client this repository ships. `ContentService.svc` is not:
+it is uncalled from here but serves clients deployed before the JSON endpoint existed, so
+retiring it needs production access logs.
+
+## Phase 2: MissionService.svc says who is still calling it
+
+Removing the WCF endpoint was the ask; staging it was the answer, because **no editor was using
+the JSON one yet**. The editor is ClickOnce-deployed and updates when a user next launches it,
+not when the site deploys - so deleting the `.svc` would have broken publishing for everyone who
+had not opened the editor since, and a broken editor cannot update itself either.
+
+So it stays, and it reports itself. Every WCF operation writes to `LogEntries`, and `SendMission`
+includes the caller's editor version - the number that decides when this can go:
+
+    MissionService.svc (deprecated WCF endpoint): SendMission by someone, mission editor 1.2.3.4
+
+That plus the `MissionEditorVersion` column, written on every publish through either endpoint,
+answers "has everyone updated?" from the site's own data. `HOSTING.md` carries the two queries.
+
+**This is what separates it from `ContentService.svc`.** That one serves clients this repository
+cannot see, so retiring it needs production access logs. This one tells you.
+
+The operations moved into `MissionServiceLogic`, which the JSON endpoint uses; the deprecated
+`MissionService` class is now a thin logging wrapper. That is what makes the eventual removal one
+commit - delete the `.svc`, the wrapper and `IMissionService`'s WCF attributes, and nothing else
+moves. It also means a JSON call is not logged as a legacy one, which it would have been had both
+routes shared a class.
+
+### The editor is not compile-checked anywhere
+
+Worth recording rather than discovering later. `MissionEditor` is WPF: the mono check cannot build
+it - `PresentationCore` and friends are not there - and the Windows job that can,
+`Build and test Zero-K`, has been **queued and never running** for every pull request in this
+stretch; its self-hosted runner is not picking work up.
+
+That is why `MissionServiceJsonClient` lives in `ZkData` and the editor holds one line. The line
+itself is unverified by any automated check, and the ~1500 lines it could have been are not.
