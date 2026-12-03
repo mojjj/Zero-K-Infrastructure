@@ -41,5 +41,6 @@ same source files, so both builds compile one codebase.
 | Lobby | `ZkLobbyServer` (+ `.Standalone`, runs under mono in a container) | `ZkLobbyServer.Core` (+ `.Standalone.Core`) |
 | Tests | `Tests`, `Tests.Database` | `Tests.Portable` |
 
-Folders not tracked by git in a local checkout (e.g. `PlanetWars`, `NightWatch`, `LuaAdmin`,
-`ModStats`, `temp`) are leftovers and not part of the project.
+Folders such as `LuaAdmin`, `ModelBase`, `ModStats`, `NightWatch`, `SpringAccountReader` and
+`PlanetWars.old` were deleted from the repository as dead code. If they show up untracked in a
+checkout, they are stale copies (for example restored by a file-sync client): don't commit them.
