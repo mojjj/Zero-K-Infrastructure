@@ -79,18 +79,25 @@ jobs:
       - name: Load the test fixture
         run: ./db/load-fixture.sh
 
-      # The Framework build, which nothing in CI did until now. It compiles eight projects -
-      # the website, ZkLobbyServer, ZkData, PlasmaShared, LobbyClient and the rest - so it is
-      # what catches a change that compiles on .NET 9 and not on .NET Framework, or the
-      # reverse. The port edits production C# in both directions, so both sides need a build.
+      # The Framework build. It is what catches a change that compiles on .NET 9 and not on
+      # .NET Framework, or the reverse; the port edits production C# in both directions, so
+      # both sides need a build.
+      #
+      # It builds the sixteen projects of the twenty in Zero-K.sln that mono can build, listed
+      # in tools/mono-buildable.proj along with the four it cannot and why. Naming asp.net
+      # here instead - which is what this step did until now - built seven of them, because a
+      # project is built only if something references it. ZeroKLobby was referenced by nothing,
+      # was therefore compiled by nobody, and had accumulated 67 dead .resx paths and two
+      # guards written for a compiler nobody uses by the time anyone tried (#219, #220).
       #
       # It does NOT compile Razor views: mono ships no aspnet_compiler.exe. That gap is
       # covered as far as it can be by tools/view-port-report.sh in the other workflow.
       #
       # Placed here rather than in test_portable.yml because this job already pulls the
-      # mono:6.12 image for the steps above, so the image is warm.
-      - name: Build the .NET Framework solution under mono
-        run: ./tools/build-website.sh
+      # mono:6.12 image for the steps above, so the image is warm. Sixteen projects cost no
+      # measurable time over seven - about 17 seconds either way, against a cold NuGet restore.
+      - name: Build the .NET Framework projects under mono
+        run: ./tools/build-website.sh tools/mono-buildable.proj
 
       - name: Run the WHR pipeline tests
         run: ./db/run-db-tests.sh
@@ -105,11 +112,6 @@ jobs:
       # build-website.sh above has already pulled Razor 3 into the NuGet cache.
       - name: Check every view still parses as Razor v3 (MVC 5)
         run: ./tools/razor-v3-check/check.sh --all
-
-      # The standalone lobby server is a new project and nothing else builds it, so without this
-      # it would rot quietly. build-website.sh takes a project as its argument.
-      - name: Build the standalone lobby server
-        run: ./tools/build-website.sh ZkLobbyServer.Standalone/ZkLobbyServer.Standalone.csproj
 
       - name: Check the EF Core model against the EF6 schema
         run: ./db/efcore-schema.sh --check
@@ -243,32 +245,37 @@ jobs:
 
       # Everything the port does with a real engine, which until now ran only on a developer
       # machine: resolve libunitsync, call it, read a real minimap out of it, and make a downloaded
-      # binary executable. Skipped by each test when no engine is mounted, so a failed fetch is not
-      # a failed build.
+      # binary executable.
+      #
+      # These tests go Inconclusive without an engine, which is right on a laptop and wrong here,
+      # and the fetch failing used to print "skipped" and leave the step green. Both were silent:
+      # the step reported "Passed!" having called no engine at all. ZK_REQUIRE_FULL_RUN=1 makes a
+      # skip a failure, and a fetch that fails is a failure in its own right.
+      #
+      # The cost is that this step now depends on an external 42MB download. The cache above makes
+      # that a cold-cache-only risk, and a cold cache that cannot reach the engine is worth being
+      # told about. Drop the env line to get the tolerant behaviour back.
       - name: Call a real Spring engine from .NET 9
+        env:
+          ZK_REQUIRE_FULL_RUN: "1"
         run: |
           set -euo pipefail
-          if ENGINE="$(./tools/fetch-engine.sh)"; then
-            ZK_DOTNET_MOUNT="$ENGINE" ./tools/dotnet.sh test Tests.Portable/Tests.Portable.csproj -v q --nologo
-          else
-            echo "skipped: no engine could be fetched"
-          fi
+          ENGINE="$(./tools/fetch-engine.sh)" || {
+            echo "no engine could be fetched, so nothing below was exercised" >&2; exit 1; }
+          ZK_DOTNET_MOUNT="$ENGINE" ./tools/dotnet.sh test Tests.Portable/Tests.Portable.csproj -v q --nologo
 
       # The whole game chain: DedicatedServer starts spring-dedicated, a headless client joins it,
       # the autohost stream reaches Talker, and the finished context is stored through
       # BattleResultHandler. This is the only check that covers any of it.
       - name: Host a game, join it, and store the result
         env:
+          # tools/dedicated-server-check.sh skips itself without curl, without an engine or
+          # without a database, and exits 0 doing it. Here all three are present, so a skip means
+          # the only check covering the game chain stopped running and said nothing.
+          ZK_REQUIRE_FULL_RUN: "1"
           ZK_CONNECTION_STRING: "Data Source=127.0.0.1,14330;Initial Catalog=zk_test;User ID=sa;Password=ZkLocal!Dev2026;MultipleActiveResultSets=true;TrustServerCertificate=true"
         run: ./tools/dedicated-server-check.sh
 
-      # The lobby server, actually running on .NET 9. ZkLobbyServer.Core building is checked in
-      # test_portable.yml; that says the chain compiles, which is a different claim. This starts
-      # the process against the database and checks it opens the port players connect to.
-      #
-      # It exists because of a defect only running found: Bind P/Invoked kernel32, which throws
-      # off Windows, so the server came up with its API listening and no player port at all.
-      # A process-is-alive check and an API-answers check would both have passed.
       # The other end of a game. tools/dedicated-server-check.sh drives an engine to the point of
       # producing a SpringBattleContext and needs an engine to do it; this takes such a context and
       # stores it through BattleResultHandler.SaveSpringBattle, which needs a database and no
@@ -278,6 +285,13 @@ jobs:
           ZK_CONNECTION_STRING: "Data Source=127.0.0.1,14330;Initial Catalog=zk_test;User ID=sa;Password=ZkLocal!Dev2026;MultipleActiveResultSets=true;TrustServerCertificate=true"
         run: ./tools/dotnet.sh run --project tools/battle-result-probe
 
+      # The lobby server, actually running on .NET 9. ZkLobbyServer.Core building is checked in
+      # test_portable.yml; that says the chain compiles, which is a different claim. This starts
+      # the process against the database and checks it opens the port players connect to.
+      #
+      # It exists because of a defect only running found: Bind P/Invoked kernel32, which throws
+      # off Windows, so the server came up with its API listening and no player port at all.
+      # A process-is-alive check and an API-answers check would both have passed.
       - name: Start the lobby server on .NET 9 and connect to it
         env:
           ZK_CONNECTION_STRING: "Data Source=127.0.0.1,14330;Initial Catalog=zk_test;User ID=sa;Password=ZkLocal!Dev2026;MultipleActiveResultSets=true;TrustServerCertificate=true"
@@ -359,12 +373,18 @@ jobs:
       # The teardown is part of what is being checked, not housekeeping. stack.sh seeds a galaxy,
       # two planets, a link, a faction and a MiscVar, and a run that left any of them behind would
       # quietly change what every later run of this fixture measures.
+      #
+      # It has to name every table the harness seeds, and it did not: WithFactionAndClan seeds a
+      # clan as well as a faction and only the faction was counted, and WithPoll and WithForumThread
+      # came later still. A cleanup that stopped working in those tables would have left the rows
+      # and the count at zero. Tables the fixture leaves empty are counted whole; ForumCategories
+      # is not one - the fixture has 23 - so that term asks for the harness's own row by name.
       - name: The fixture is as it was found
         run: |
           set -euo pipefail
           left=$(docker exec zk-db /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa \
               -P 'ZkLocal!Dev2026' -C -d zk_test -h -1 -W \
-              -Q "SET NOCOUNT ON; SELECT (SELECT COUNT(*) FROM Galaxies) + (SELECT COUNT(*) FROM Planets) + (SELECT COUNT(*) FROM Links) + (SELECT COUNT(*) FROM Factions) + (SELECT COUNT(*) FROM MiscVars WHERE VarName IN ('planetWarsMode', 'LobbyApiUrl', 'LobbyApiSecret'))")
+              -Q "SET NOCOUNT ON; SELECT (SELECT COUNT(*) FROM Galaxies) + (SELECT COUNT(*) FROM Planets) + (SELECT COUNT(*) FROM Links) + (SELECT COUNT(*) FROM Factions) + (SELECT COUNT(*) FROM Clans) + (SELECT COUNT(*) FROM Polls) + (SELECT COUNT(*) FROM PollOptions) + (SELECT COUNT(*) FROM ForumThreads) + (SELECT COUNT(*) FROM ForumPosts) + (SELECT COUNT(*) FROM ForumCategories WHERE Title = 'Harness Category') + (SELECT COUNT(*) FROM MiscVars WHERE VarName IN ('planetWarsMode', 'LobbyApiUrl', 'LobbyApiSecret'))")
           echo "rows the stack could have left behind: $left"
           [ "$left" = "0" ] || { echo "the stack did not clean up after itself"; exit 1; }
 

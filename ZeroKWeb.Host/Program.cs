@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Net.Http;
 using System.Threading.Tasks;
@@ -60,6 +61,24 @@ namespace ZeroKWeb.Host
                 ? Environment.GetEnvironmentVariable("ZK_HOST_URLS") ?? Url
                 : Url;
             builder.WebHost.UseUrls(urls);
+
+            // Upload size, which Web.config sets for IIS and nothing set here.
+            //
+            //     <httpRuntime maxRequestLength="5000000" />          ASP.NET, in KILOBYTES
+            //     <requestLimits maxAllowedContentLength="500000000" />   IIS, in BYTES
+            //
+            // The smaller of those binds, so the live site accepts roughly 477MB. Kestrel defaults
+            // to 30,000,000 bytes and the multipart form reader to 128MB, so without this the port
+            // answered 413 to anything over ~30MB - measured, not assumed. Map archives are
+            // routinely larger than that, and UploadResource is how they arrive.
+            //
+            // Both limits are needed and they are different things: Kestrel's is the outer one on
+            // the request body, FormOptions' applies when a multipart form is parsed, which is the
+            // shape an actual upload arrives in.
+            const long uploadLimit = 500_000_000;
+            builder.WebHost.ConfigureKestrel(options => options.Limits.MaxRequestBodySize = uploadLimit);
+            builder.Services.Configure<Microsoft.AspNetCore.Http.Features.FormOptions>(
+                options => options.MultipartBodyLengthLimit = uploadLimit);
             // The HttpPostedFileBase binder. Without it an upload action compiles and always
             // receives null - see ZeroKWeb.Core/Mvc5Compat/HttpPostedFileCompat.cs. Inserted at 0
             // so it is consulted before the built-in providers, none of which know the type.
@@ -107,7 +126,7 @@ namespace ZeroKWeb.Host
             // The website reads Ratings.RatingSystems and Ratings.MapRatings as STATICS, in
             // eight files - ChartsController, HomeController, AdminController,
             // PlanetwarsAdminController, WhrController, HtmlHelperExtensions.Portable,
-            // Ladders/ladders.cshtml and Factions/FactionBox.cshtml - and nothing in the website
+            // Ladders/Ladders.cshtml and Factions/FactionBox.cshtml - and nothing in the website
             // ever fills them. The only caller of either Init() is ZkLobbyServer.ZkLobbyServer,
             // which the live site starts IN ITS OWN PROCESS. So these pages work today because
             // the lobby server happens to share their memory.
@@ -174,6 +193,52 @@ namespace ZeroKWeb.Host
 
             app.MapControllerRoute("default", "{controller=Home}/{action=Index}/{id?}");
 
+            // content/ is the fifth, and it is the one a GAME CLIENT follows rather than a
+            // browser. ResourceLinkProvider hands out {BaseSiteUrl}/content/{maps|games}/{file}
+            // as a download link whenever that file is on the site's disk - so the site
+            // advertises these URLs itself, and until this they answered 404 on the port while
+            // IIS served them.
+            //
+            // Map and game archives also need their media type spelled out. Web.config does it
+            // for IIS:
+            //
+            //     <mimeMap fileExtension=".sd7" mimeType="application/octet-stream" />
+            //     <mimeMap fileExtension=".sdz" mimeType="application/octet-stream" />
+            //
+            // ASP.NET Core's FileExtensionContentTypeProvider knows neither, and
+            // ServeUnknownFileTypes is false by default - which does not mean "serve it with no
+            // type", it means 404. So the same two extensions are added here and no others:
+            // .sdp is scanned by PlasmaResourceChecker but has no mimeMap either, so IIS does
+            // not serve it today and neither should this. Reproduce, do not improve.
+            var archives = new Microsoft.AspNetCore.StaticFiles.FileExtensionContentTypeProvider();
+            archives.Mappings[".sd7"] = "application/octet-stream";
+            archives.Mappings[".sdz"] = "application/octet-stream";
+
+            foreach (var assets in new[] { "img", "Scripts", "Styles", GlobalConst.ResourceFolder, "content" })
+            {
+                // CREATED rather than skipped, and that is a fix rather than a convenience. The
+                // mapping is decided once at startup, so skipping a directory that is not there
+                // yet means it stays unserved for the life of the process - and content/ and
+                // Resources/ are written by AutoRegistrator ON a deployment, after the site is
+                // already running. A deploy in that order advertised download links that answered
+                // 404 until somebody restarted the site, with nothing to say why.
+                //
+                // It costs a checkout nothing, which is what the previous comment here was
+                // protecting: git does not track empty directories, so creating them leaves no
+                // untracked noise. PhysicalFileProvider throws if its root is missing, which is
+                // why the old code skipped rather than mapped.
+                var directory = System.IO.Path.Combine(FindSiteRoot(), assets);
+                System.IO.Directory.CreateDirectory(directory);
+
+                app.UseStaticFiles(new StaticFileOptions
+                {
+                    FileProvider = new Microsoft.Extensions.FileProviders.PhysicalFileProvider(directory),
+                    RequestPath = "/" + assets,
+                    ContentTypeProvider = archives,
+                });
+            }
+
+
             if (serving)
             {
                 // Static content, and ONLY these three directories. WebRootPath above is the site
@@ -181,8 +246,11 @@ namespace ZeroKWeb.Host
                 // Web.config and every .cs file in the project. Named folders, mapped one at a
                 // time, is the difference between serving a site and publishing its source.
                 //
-                // Not done for the checks: they assert HTML, and this is the kind of thing that
-                // should differ between "serve it" and "test it" only deliberately.
+                // The bundles stay serve-only, and that part IS deliberate: registering them sets
+                // Bundles.BuiltPath, which changes the page from eleven script tags to one per
+                // bundle - and eleven is what the harness asserts. The asset directories moved
+                // above this block, because "the checks assert HTML" stopped being true the moment
+                // /content/maps had something worth asserting that is not HTML.
                 // The built bundles, when tools/build-assets.mjs has produced them. Without them
                 // the page lists eleven scripts individually, which is the developer answer and
                 // what the harness asserts; with them it is one tag per bundle, which is what the
@@ -216,18 +284,6 @@ namespace ZeroKWeb.Host
                 // The directory is not in the repository - AutoRegistrator writes it on a
                 // deployment - and the loop below skips what is not there, so this costs a
                 // checkout nothing.
-                foreach (var assets in new[] { "img", "Scripts", "Styles", GlobalConst.ResourceFolder })
-                {
-                    var directory = System.IO.Path.Combine(FindSiteRoot(), assets);
-                    if (!System.IO.Directory.Exists(directory)) continue;
-
-                    app.UseStaticFiles(new StaticFileOptions
-                    {
-                        FileProvider = new Microsoft.Extensions.FileProviders.PhysicalFileProvider(directory),
-                        RequestPath = "/" + assets,
-                    });
-                }
-
                 Console.WriteLine("serving on " + urls + " - try /Home/NotLoggedIn, /Tourney, /Harness/ForumPath/3");
                 await app.RunAsync();
                 return 0;
@@ -344,6 +400,12 @@ namespace ZeroKWeb.Host
                     "  dispatched by request class, and answered with the matching response");
                 failures += Check(listBody.Contains("Missions"),
                     "  the response envelope carries its Missions field");
+
+                // The header, which six assertions on the body do not cover. MissionServiceController
+                // returns Content(response, "application/json"); nothing said so until /ContentService
+                // got the same assertion and the omission here became obvious.
+                failures += Check(list.Content.Headers.ContentType?.MediaType == "application/json",
+                    "  as application/json (" + (list.Content.Headers.ContentType?.MediaType ?? "none") + ")");
 
                 var missing = await client.PostAsync(Url + "/MissionService",
                     new StringContent(
@@ -646,6 +708,15 @@ namespace ZeroKWeb.Host
                 failures += await CheckPlanetwarsActionSurface();
                 failures += await CheckClanActionSurface();
                 failures += await CheckFormPostsAreGuarded();
+                failures += await CheckPagesOnlyASignedInVisitorSees();
+                failures += await CheckPagesOnlyAnAdminSees();
+                failures += await CheckTheNewsFeed();
+                failures += await CheckContentService();
+                failures += await CheckMissionDownloads();
+                failures += await CheckReplayDownload();
+                failures += await CheckGameModeAndInfolog();
+                failures += await CheckContentArchivesAreServed();
+                failures += await CheckUploadSizeLimit();
                 failures += await CheckPlanetWarsMatchMaker();
 
                 Console.WriteLine();
@@ -1662,7 +1733,18 @@ namespace ZeroKWeb.Host
         /// <summary>The password AsModerator sets, named so a check inside it can send it back.</summary>
         private const string ModeratorPassword = "harness-moderator-password";
 
-        private static async Task<int> AsModerator(Func<HttpClient, Task<int>> body)
+        private static Task<int> AsModerator(Func<HttpClient, Task<int>> body)
+        {
+            return AsAccount(AdminLevel.Moderator, body);
+        }
+
+        /// <summary>
+        /// Signs in as the first account at the level asked for, hands the body a client carrying
+        /// the cookie, and puts the password and admin level back afterwards. The level is SET
+        /// rather than assumed: `ZkData.Core -- grant` can have left the account with one, which
+        /// turned a 403 assertion into a 200 and the check into a puzzle, so this owns that state.
+        /// </summary>
+        private static async Task<int> AsAccount(AdminLevel level, Func<HttpClient, Task<int>> body)
         {
             const string password = ModeratorPassword;
             string name;
@@ -1675,7 +1757,7 @@ namespace ZeroKWeb.Host
                 name = account.Name;
                 originalHash = account.PasswordBcrypt;
                 originalAdminLevel = account.AdminLevel;
-                account.AdminLevel = AdminLevel.Moderator;
+                account.AdminLevel = level;
                 account.SetPasswordPlain(password);
                 db.SaveChanges();
             }
@@ -1693,6 +1775,13 @@ namespace ZeroKWeb.Host
                     await client.PostAsync(Url + "/Harness/Login", new FormUrlEncodedContent(
                         new[] { new KeyValuePair<string, string>("login", name),
                                 new KeyValuePair<string, string>("password", password) }));
+
+                    // If the cookie did not take, every page below answers 302 or 403 and each
+                    // line fails with a number that does not say why. Said once, here.
+                    var whoami = await (await client.GetAsync(Url + "/Harness/Whoami")).Content.ReadAsStringAsync();
+                    if (!whoami.Contains("signed in as " + name))
+                        return Check(false, "  could not sign in, so none of this ran (" + whoami.Trim() + ")");
+
                     return await body(client);
                 }
             }
@@ -1947,6 +2036,876 @@ namespace ZeroKWeb.Host
         /// The account is joined to both, and put back afterwards, because a clan page with no
         /// members renders a different and much shorter view of itself.
         /// </summary>
+        /// <summary>
+        /// Seeds one poll with two options, the way WithFactionAndClan seeds a faction and a clan,
+        /// and removes them again. The fixture has no Polls rows - no forum threads, news, missions
+        /// or clans either - which is the whole reason 55 of the site's 119 views are never
+        /// rendered by any run here. Seeding is how that gets fixed one view at a time without
+        /// committing data to the fixture, where it would move every count the other checks assert.
+        /// </summary>
+        private static async Task<int> WithPoll(Func<int, Task<int>> body)
+        {
+            int pollID;
+            using (var db = new ZkDataContext())
+            {
+                var poll = new Poll { QuestionText = "Harness Poll", IsHeadline = false, IsVisible = true };
+                poll.PollOptions.Add(new PollOption { OptionText = "Harness Option One" });
+                poll.PollOptions.Add(new PollOption { OptionText = "Harness Option Two" });
+                db.Polls.Add(poll);
+                db.SaveChanges();
+                pollID = poll.PollID;
+            }
+
+            try
+            {
+                return await body(pollID);
+            }
+            finally
+            {
+                using (var db = new ZkDataContext())
+                {
+                    var poll = db.Polls.FirstOrDefault(x => x.PollID == pollID);
+                    if (poll != null)
+                    {
+                        db.PollOptions.RemoveRange(db.PollOptions.Where(o => o.PollID == pollID));
+                        db.Polls.Remove(poll);
+                        db.SaveChanges();
+                    }
+                }
+            }
+        }
+
+        /// <summary>
+        /// The pages an anonymous request never reaches. /Charts, /My/Commanders, /Wiki and the
+        /// rest answer 302 to a visitor who is not signed in, so every check here had only ever
+        /// seen the logged-out half of the site - and the half that breaks is the other one. The
+        /// layout is the proof: TopMenu calls a child action for authenticated visitors ONLY, so
+        /// it was 200 anonymous and 500 signed in, on every page at once, and nothing anonymous
+        /// could have found it.
+        ///
+        /// Each page is asserted to be a whole page with no unprocessed Razor left in it, which is
+        /// what separates "the view ran" from "the layout ran and the view threw".
+        /// </summary>
+        private static async Task<int> CheckPagesOnlyASignedInVisitorSees()
+        {
+            Console.WriteLine();
+            Console.WriteLine("pages only a signed-in visitor sees:");
+
+            return await AsAccount(AdminLevel.None, async client => await WithForumThread(async (threadID, postID) =>
+            {
+                var failures = 0;
+                foreach (var path in new[]
+                         {
+                             "/My/Commanders", "/My/UnlockList", "/Clans/Create", "/Wiki", "/MapBans",
+                             // Needs a thread to post into, which is what WithForumThread is for.
+                             "/Forum/NewPost?threadID=" + threadID,
+                             // And the thread itself. A thread is only reachable with a forum
+                             // category attached: ForumPostListViewComponent reads
+                             // thread.ForumCategory.ForumMode without a null check, exactly as
+                             // ForumController.cs:177 does on MVC 5, so a category-less thread is
+                             // a NullReferenceException on both stacks and not a port defect.
+                             "/Forum/Thread/" + threadID,
+                             "/PostHistory/Index/" + postID,
+                         })
+                {
+                    var response = await client.GetAsync(Url + path);
+                    var html = await response.Content.ReadAsStringAsync();
+                    failures += Check(response.IsSuccessStatusCode && html.Contains("</html>"),
+                        "  " + path + " is a whole page (" + (int)response.StatusCode + ", " + html.Length + " bytes)");
+                    failures += Check(!html.Contains("@Html.") && !html.Contains("@Model"),
+                        "  and no unprocessed Razor survived in it");
+                }
+
+                // The seeded post reaches the page rather than only its chrome - the same
+                // distinction WithFactionAndClan draws, and the one an "is it 200" check misses.
+                var thread = await (await client.GetAsync(Url + "/Forum/Thread/" + threadID)).Content.ReadAsStringAsync();
+                failures += Check(thread.Contains("Harness post body one"), "  and the thread shows its posts");
+
+                return failures;
+            }));
+        }
+
+        /// <summary>
+        /// The pages behind [Auth(Role = AdminLevel.SuperAdmin)] and the moderator surface. Nothing
+        /// here had ever rendered them: CheckSignIn deliberately sets AdminLevel.None, because its
+        /// own assertion is that a 403 means "recognised, then refused", so the whole admin half of
+        /// the site was reachable by no check at all. These are the least-visited pages on the site
+        /// and the ones a port breaks most quietly.
+        /// </summary>
+        private static async Task<int> CheckPagesOnlyAnAdminSees()
+        {
+            Console.WriteLine();
+            Console.WriteLine("pages only an admin sees:");
+
+            int accountID;
+            using (var db = new ZkDataContext()) accountID = db.Accounts.OrderBy(a => a.AccountID).First().AccountID;
+
+            var failures = await AsAccount(AdminLevel.SuperAdmin, async client =>
+            {
+                var admin = 0;
+                foreach (var path in new[]
+                         {
+                             "/Admin/EditDynamicConfig", "/Users", "/Users/Detail/" + accountID,
+                             "/Charts", "/Lobby/BlockedVPNs", "/LobbyNews/Edit", "/Mods/Edit",
+                         })
+                {
+                    var response = await client.GetAsync(Url + path);
+                    var html = await response.Content.ReadAsStringAsync();
+                    admin += Check(response.IsSuccessStatusCode && html.Contains("</html>"),
+                        "  " + path + " is a whole page (" + (int)response.StatusCode + ", " + html.Length + " bytes)");
+                    admin += Check(!html.Contains("@Html.") && !html.Contains("@Model"),
+                        "  and no unprocessed Razor survived in it");
+                }
+                return admin;
+            });
+
+            // Which proves nothing unless these pages are actually shut to everyone else. Without
+            // this, an [Auth] attribute that stopped being applied in the port would make the whole
+            // sweep above pass more easily, not less - the failure would look like success.
+            // AllowAutoRedirect = false matters more than it looks. A plain HttpClient follows the
+            // 302 to the login page and reports ITS 200, so the first version of this check failed
+            // against a site that was shutting the page correctly. Checked with curl before
+            // believing it, which is the only reason it reads as a redirect here and not a finding.
+            using (var anonymous = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }))
+            {
+                var shut = await anonymous.GetAsync(Url + "/Admin/EditDynamicConfig");
+                failures += Check(shut.StatusCode == System.Net.HttpStatusCode.Redirect,
+                    "  and /Admin/EditDynamicConfig redirects a visitor who is not signed in ("
+                    + (int)shut.StatusCode + ")");
+            }
+
+            // /Tourney is the admin page this cannot reach. TourneyController.Index calls
+            // Global.LobbyApi.GetTourneyBattles() with no null check, so with no lobby server
+            // configured it is a NullReferenceException on BOTH stacks rather than a port defect -
+            // the same shape as /Planetwars/MatchMaker, and it runs for real under tools/stack.sh.
+            if (ZeroKWeb.Global.LobbyApi == null)
+            {
+                Console.WriteLine("   ....  /Tourney needs a lobby server and none is configured - "
+                                  + "run tools/stack.sh, which starts one");
+                return failures;
+            }
+
+            return failures + await AsAccount(AdminLevel.SuperAdmin, async client =>
+            {
+                using (var db = new ZkDataContext())
+                {
+                    var account = db.Accounts.Single(a => a.AccountID == accountID);
+                    account.IsTourneyController = true;
+                    db.SaveChanges();
+                }
+
+                try
+                {
+                    var response = await client.GetAsync(Url + "/Tourney");
+                    var html = await response.Content.ReadAsStringAsync();
+                    return Check(response.IsSuccessStatusCode && html.Contains("</html>"),
+                        "  /Tourney rendered against a real lobby server ("
+                        + (int)response.StatusCode + ", " + html.Length + " bytes)");
+                }
+                finally
+                {
+                    using (var db = new ZkDataContext())
+                    {
+                        var account = db.Accounts.Single(a => a.AccountID == accountID);
+                        account.IsTourneyController = false;
+                        db.SaveChanges();
+                    }
+                }
+            });
+        }
+
+        /// <summary>
+        /// A body larger than Kestrel's default is accepted, because Web.config says IIS accepts
+        /// one and the port has to match.
+        ///
+        ///     <httpRuntime maxRequestLength="5000000" />              ASP.NET, in KILOBYTES
+        ///     <requestLimits maxAllowedContentLength="500000000" />   IIS, in BYTES
+        ///
+        /// The smaller binds, so the live site takes roughly 477MB. Kestrel defaults to 30,000,000
+        /// bytes, so the port answered 413 to anything larger - and map archives, which arrive
+        /// through UploadResource, are routinely larger than that.
+        ///
+        /// It posts to Harness/BodyLength, which reads the body and answers with the count and
+        /// nothing else. Posting to a real endpoint instead put 31MB of zeroes through an exception
+        /// message and into the harness log - a 31MB log file on every run, measured the hard way.
+        /// Counting the bytes back is also a stronger assertion than "not a 413": it says the whole
+        /// body arrived, not merely that the request was not rejected outright.
+        /// </summary>
+        private static async Task<int> CheckUploadSizeLimit()
+        {
+            Console.WriteLine();
+            Console.WriteLine("upload size:");
+
+            // Just over Kestrel's 30,000,000-byte default: enough to prove the limit moved,
+            // small enough not to make every run carry half a gigabyte.
+            var body = new byte[31_000_000];
+
+            using (var client = new HttpClient())
+            {
+                client.Timeout = TimeSpan.FromMinutes(2);
+                try
+                {
+                    var response = await client.PostAsync(Url + "/Harness/BodyLength", new ByteArrayContent(body));
+                    var answer = (await response.Content.ReadAsStringAsync()).Trim();
+
+                    return Check(response.IsSuccessStatusCode && answer == "read " + body.Length,
+                        "  a " + (body.Length / 1_000_000) + "MB body arrives whole ("
+                        + (int)response.StatusCode + ", " + answer + ") - Kestrel's default would make this 413");
+                }
+                catch (Exception ex)
+                {
+                    // Refusing an oversized body does not always arrive as a 413. Kestrel can reset
+                    // the connection while the client is still writing, which surfaces here as an
+                    // HttpRequestException - and an uncaught one took the whole harness down with
+                    // SIGABRT instead of failing this one line. Found by running the control for
+                    // this check, which is the point of running controls.
+                    return Check(false, "  a " + (body.Length / 1_000_000) + "MB body was refused: "
+                                        + ex.GetType().Name + " - the request limit is not configured");
+                }
+            }
+        }
+
+        /// <summary>
+        /// Map and game archives download from the site itself, and until 2026-10-02 they did not.
+        ///
+        /// ResourceLinkProvider hands a client {BaseSiteUrl}/content/{maps|games}/{file} as a
+        /// download link whenever that file is on the site's disk - so the site advertises these
+        /// URLs. IIS serves them, with the media type Web.config spells out in a mimeMap. The port
+        /// served neither: `content` was not among the mapped directories, and ASP.NET Core's
+        /// content-type provider knows neither .sd7 nor .sdz - and an unknown extension is not
+        /// served untyped, it is a 404.
+        ///
+        /// So a player following the site's own download link got a 404 from the ported stack
+        /// while the link kept being advertised. Both halves are fixed; this is what holds them.
+        /// </summary>
+        private static async Task<int> CheckContentArchivesAreServed()
+        {
+            Console.WriteLine();
+            Console.WriteLine("map and game archives:");
+
+            var root = FindSiteRoot();
+            var maps = System.IO.Path.Combine(root, "content", "maps");
+            var archive = System.IO.Path.Combine(maps, "harness-probe.sd7");
+            var unmapped = System.IO.Path.Combine(maps, "harness-probe.cs");
+
+            System.IO.Directory.CreateDirectory(maps);
+            System.IO.File.WriteAllText(archive, "not a real archive");
+            System.IO.File.WriteAllText(unmapped, "// not an archive either");
+
+            try
+            {
+                var failures = 0;
+                using (var client = new HttpClient())
+                {
+                    var got = await client.GetAsync(Url + "/content/maps/harness-probe.sd7");
+                    failures += Check(got.IsSuccessStatusCode,
+                        "  an .sd7 under content/maps is served (" + (int)got.StatusCode + ")");
+                    failures += Check(got.Content.Headers.ContentType?.MediaType == "application/octet-stream",
+                        "  as application/octet-stream, the type Web.config gives IIS ("
+                        + (got.Content.Headers.ContentType?.MediaType ?? "none") + ")");
+
+                    // The other half of the fix: two extensions were mapped, not "serve anything".
+                    // ServeUnknownFileTypes = true would have made the first check pass too, while
+                    // also publishing every file that lands in these directories.
+                    var denied = await client.GetAsync(Url + "/content/maps/harness-probe.cs");
+                    failures += Check(!denied.IsSuccessStatusCode,
+                        "  and an extension with no mapping is still refused ("
+                        + (int)denied.StatusCode + ")");
+                }
+                return failures;
+            }
+            finally
+            {
+                try { System.IO.File.Delete(archive); } catch { }
+                try { System.IO.File.Delete(unmapped); } catch { }
+            }
+        }
+
+        /// <summary>
+        /// The last two endpoints that name a content type and had never been called: the game
+        /// mode's JSON download, and the infolog page.
+        ///
+        /// The second one does not work, and cannot be made to from here. BattlesController.Logs
+        /// calls ReplayStorage.GetFileContent, which dereferences the Azure container client
+        /// without checking it - and that client is NULL whenever replay storage is not configured,
+        /// which the constructor already warns about before returning early. So on any deployment
+        /// without blob storage the infolog page is a 500 for the moderators who are the only ones
+        /// who can see it.
+        ///
+        /// Its sibling handles the same case: ReplaysController.Download wraps the blob call in a
+        /// try/catch and falls back to local disk. Logs has neither the catch nor the fallback.
+        /// Same code on both stacks, so it is not a port defect, and the note records it rather
+        /// than asserting it.
+        /// </summary>
+        private static async Task<int> CheckGameModeAndInfolog()
+        {
+            Console.WriteLine();
+            Console.WriteLine("game mode download, and the infolog page:");
+
+            var failures = await WithGameMode(async (gameModeID, shortName, json) =>
+            {
+                var seeded = 0;
+                using (var client = new HttpClient())
+                {
+                    var detail = await client.GetAsync(Url + "/Mods/Detail/" + gameModeID);
+                    var detailHtml = await detail.Content.ReadAsStringAsync();
+                    seeded += Check(detail.IsSuccessStatusCode && detailHtml.Contains("</html>"),
+                        "  /Mods/Detail is a whole page (" + (int)detail.StatusCode + ", "
+                        + detailHtml.Length + " bytes)");
+
+                    var download = await client.GetAsync(Url + "/Mods/Download/" + gameModeID);
+                    var body = await download.Content.ReadAsStringAsync();
+                    seeded += Check(download.IsSuccessStatusCode
+                                    && download.Content.Headers.ContentType?.MediaType == "application/json",
+                        "  /Mods/Download is application/json ("
+                        + (download.Content.Headers.ContentType?.MediaType ?? "none") + ")");
+                    seeded += Check(body == json, "  and the body is that game mode's JSON");
+
+                    // The filename is built from ShortName. A download whose name is lost is still
+                    // a 200 of the right bytes, so nothing else here would notice.
+                    var disposition = download.Content.Headers.ContentDisposition;
+                    seeded += Check(disposition?.FileName?.Contains(shortName) == true,
+                        "  offered as " + shortName + ".json (" + (disposition?.FileName ?? "no filename") + ")");
+                }
+                return seeded;
+            });
+
+            // Recorded, not asserted - there is no blob storage here and the endpoint needs one.
+            failures += await AsModerator(async moderator =>
+            {
+                int battleID;
+                using (var db = new ZkDataContext()) battleID = db.SpringBattles.OrderBy(x => x.SpringBattleID).First().SpringBattleID;
+
+                var logs = await moderator.GetAsync(Url + "/Battles/Logs/" + battleID);
+                Console.WriteLine("   note  /Battles/Logs answers " + (int)logs.StatusCode
+                                  + " with no blob storage configured - ReplayStorage.GetFileContent "
+                                  + "dereferences a null container client, on both stacks. "
+                                  + "ReplaysController.Download catches and falls back to disk; this does not.");
+                return 0;
+            });
+
+            return failures;
+        }
+
+        /// <summary>
+        /// Seeds one game mode and removes it. ForumThreadID is nullable here and Detail reaches it
+        /// with ?., so unlike the mission and news helpers this one needs no thread behind it.
+        /// </summary>
+        private static async Task<int> WithGameMode(Func<int, string, string, Task<int>> body)
+        {
+            const string shortName = "harnessmode";
+            const string json = "{\"harness\":true}";
+            int gameModeID;
+
+            using (var db = new ZkDataContext())
+            {
+                var maintainer = db.Accounts.OrderBy(a => a.AccountID).First();
+                var mode = new GameMode
+                {
+                    ShortName = shortName,
+                    DisplayName = "Harness Game Mode",
+                    GameModeJson = json,
+                    IsFeatured = false,
+                    Created = DateTime.UtcNow,
+                    LastModified = DateTime.UtcNow,
+                    MaintainerAccountID = maintainer.AccountID,
+                };
+                db.GameModes.Add(mode);
+                db.SaveChanges();
+                gameModeID = mode.GameModeID;
+            }
+
+            try
+            {
+                return await body(gameModeID, shortName, json);
+            }
+            finally
+            {
+                using (var db = new ZkDataContext())
+                {
+                    var mode = db.GameModes.FirstOrDefault(x => x.GameModeID == gameModeID);
+                    if (mode != null) { db.GameModes.Remove(mode); db.SaveChanges(); }
+                }
+            }
+        }
+
+        /// <summary>
+        /// Downloading a replay off local disk, which nothing here had done.
+        ///
+        /// ReplaysController.Download tries blob storage first and falls back to
+        /// ReplayStorage.GetLocalFileContent, under GlobalConst.SpringieDataDir. That path used to
+        /// be a hardcoded c:\projekty\springie_spring which off Windows was not a path at all but
+        /// an ordinary filename - which is where the 72MB of engine once in this working tree came
+        /// from. It resolves under the user profile on Unix now, and this is the first thing to
+        /// read a file back through it.
+        ///
+        /// **A replay that is not there answers 500**, and that is recorded rather than asserted.
+        /// GetLocalFileContent returns null and File(null, ...) throws ArgumentNullException, on
+        /// both stacks - MVC 5's FileContentResult rejects a null array in the same way. It is the
+        /// third instance of one shape in this harness: a lookup returns null for "not found" and
+        /// the thing handed that null does not expect one. /ContentService has the same, and
+        /// PollController had it until it was fixed. Fixing this one is a production behaviour
+        /// change and belongs in its own review.
+        /// </summary>
+        private static async Task<int> CheckReplayDownload()
+        {
+            Console.WriteLine();
+            Console.WriteLine("replay download:");
+
+            var name = "harness-probe.sdfz";
+            var contents = new byte[] { 11, 22, 33, 44, 55 };
+            var folder = Path.Combine(GlobalConst.SpringieDataDir, "demos-server");
+            var path = Path.Combine(folder, name);
+
+            Directory.CreateDirectory(folder);
+            File.WriteAllBytes(path, contents);
+
+            try
+            {
+                var failures = 0;
+                using (var client = new HttpClient())
+                {
+                    var got = await client.GetAsync(Url + "/Replays/Download?name=" + name);
+                    var bytes = await got.Content.ReadAsByteArrayAsync();
+
+                    failures += Check(got.IsSuccessStatusCode,
+                        "  a replay on local disk is served (" + (int)got.StatusCode + ")");
+                    failures += Check(got.Content.Headers.ContentType?.MediaType == "application/octet-stream",
+                        "  as an octet-stream ("
+                        + (got.Content.Headers.ContentType?.MediaType ?? "none") + ")");
+
+                    // The bytes, not the length: a wrong file of the right size would pass a count.
+                    failures += Check(bytes.Length == contents.Length && bytes[0] == contents[0]
+                                      && bytes[4] == contents[4],
+                        "  and it is that file's bytes (" + bytes.Length + " of " + contents.Length + ")");
+
+                    // Which also says SpringieDataDir resolved to somewhere real: the file was
+                    // written through GlobalConst and read back through ReplayStorage, and the two
+                    // agreeing is the whole point on a platform where that used to be a filename.
+                    failures += Check(Directory.Exists(folder),
+                        "  through SpringieDataDir, which is a directory here (" + folder + ")");
+
+                    var missing = await client.GetAsync(Url + "/Replays/Download?name=not-a-replay.sdfz");
+                    Console.WriteLine("   note  a replay that is not there answers " + (int)missing.StatusCode
+                                      + " - GetLocalFileContent returns null and File(null, ...) throws, "
+                                      + "on both stacks");
+                }
+                return failures;
+            }
+            finally
+            {
+                try { File.Delete(path); } catch { }
+            }
+        }
+
+        /// <summary>
+        /// The two file downloads a mission serves, and the resumable one in particular.
+        ///
+        /// CheckResumableDownload already exercises ResumingFileContentResult - but through
+        /// /Harness/Resumable, an endpoint written for it, over ten bytes this process made up.
+        /// That checks the SHIM. It does not check that a production action wires it up, or that it
+        /// survives a byte array that came out of a varbinary column. This does, over
+        /// MissionsController.File, which is what a player's client actually downloads.
+        ///
+        /// Note the URL: the action takes `name`, and the default route calls its third segment
+        /// `id`, so /Missions/File/1 binds NOTHING and ends in a 500 from Single(). ?name=1 is the
+        /// shape that works - the parameter accepts an id or a name, which is why it parses. That
+        /// is true on MVC 5 as well; it is routing, not a port defect, and it is written down here
+        /// because it looks exactly like one.
+        /// </summary>
+        private static async Task<int> CheckMissionDownloads()
+        {
+            Console.WriteLine();
+            Console.WriteLine("mission downloads:");
+
+            return await WithMission(async (missionID, name, mutator) =>
+            {
+                var failures = 0;
+                using (var client = new HttpClient())
+                {
+                    var detail = await client.GetAsync(Url + "/Missions/Detail/" + missionID);
+                    var detailHtml = await detail.Content.ReadAsStringAsync();
+                    failures += Check(detail.IsSuccessStatusCode && detailHtml.Contains("</html>"),
+                        "  /Missions/Detail is a whole page (" + (int)detail.StatusCode + ", "
+                        + detailHtml.Length + " bytes)");
+                    failures += Check(detailHtml.Contains(name), "  and the mission reached it");
+
+                    var script = await client.GetAsync(Url + "/Missions/Script/" + missionID);
+                    failures += Check(script.IsSuccessStatusCode
+                                      && script.Content.Headers.ContentType?.MediaType == "application/octet-stream",
+                        "  /Missions/Script is an octet-stream ("
+                        + (script.Content.Headers.ContentType?.MediaType ?? "none") + ")");
+
+                    var whole = await client.GetAsync(Url + "/Missions/File?name=" + missionID);
+                    var wholeBytes = await whole.Content.ReadAsByteArrayAsync();
+                    failures += Check(whole.IsSuccessStatusCode && wholeBytes.Length == mutator.Length,
+                        "  /Missions/File returns the mutator whole (" + (int)whole.StatusCode + ", "
+                        + wholeBytes.Length + " of " + mutator.Length + " bytes)");
+                    failures += Check(whole.Headers.AcceptRanges.Contains("bytes"),
+                        "  advertising Accept-Ranges: bytes");
+
+                    // The part the harness endpoint cannot tell you: a real action, a real column.
+                    var request = new HttpRequestMessage(HttpMethod.Get, Url + "/Missions/File?name=" + missionID);
+                    request.Headers.Range = new System.Net.Http.Headers.RangeHeaderValue(1, 3);
+                    var partial = await client.SendAsync(request);
+                    var partialBytes = await partial.Content.ReadAsByteArrayAsync();
+
+                    failures += Check((int)partial.StatusCode == 206,
+                        "  a Range request is 206 Partial Content (" + (int)partial.StatusCode + ")");
+                    failures += Check(partial.Content.Headers.ContentRange?.ToString()
+                                      == "bytes 1-3/" + mutator.Length,
+                        "  Content-Range names the slice and the total ("
+                        + partial.Content.Headers.ContentRange + ")");
+                    failures += Check(partialBytes.Length == 3 && partialBytes[0] == mutator[1]
+                                      && partialBytes[2] == mutator[3],
+                        "  and the bytes are the slice asked for, not the first three");
+                }
+                return failures;
+            });
+        }
+
+        /// <summary>
+        /// Seeds one mission, and the thread and category its NOT NULL ForumThreadID needs. The
+        /// mutator is six bytes whose values differ, so a check that returned the wrong slice cannot
+        /// pass by accident.
+        /// </summary>
+        private static async Task<int> WithMission(Func<int, string, byte[], Task<int>> body)
+        {
+            const string name = "Harness Mission";
+            var mutator = new byte[] { 10, 20, 30, 40, 50, 60 };
+            int missionID, threadID, categoryID;
+
+            using (var db = new ZkDataContext())
+            {
+                var author = db.Accounts.OrderBy(a => a.AccountID).First();
+
+                var category = new ForumCategory { Title = "Harness Mission Category", ForumMode = ForumMode.Missions };
+                db.ForumCategories.Add(category);
+                db.SaveChanges();
+                categoryID = category.ForumCategoryID;
+
+                var thread = new ForumThread
+                {
+                    Title = name,
+                    Created = DateTime.UtcNow,
+                    LastPost = DateTime.UtcNow,
+                    CreatedAccountID = author.AccountID,
+                    LastPostAccountID = author.AccountID,
+                    ForumCategoryID = categoryID,
+                };
+                db.ForumThreads.Add(thread);
+                db.SaveChanges();
+                threadID = thread.ForumThreadID;
+
+                var mission = new Mission
+                {
+                    Name = name,
+                    Image = new byte[] { 1, 2, 3, 4 },
+                    Mutator = mutator,
+                    Script = "seeded by the harness",
+                    CreatedTime = DateTime.UtcNow,
+                    ModifiedTime = DateTime.UtcNow,
+                    Revision = 1,
+                    AccountID = author.AccountID,
+                    MinHumans = 1,
+                    MaxHumans = 2,
+                    IsScriptMission = true,
+                    MissionRunCount = 0,
+                    IsDeleted = false,
+                    IsCoop = false,
+                    ForumThreadID = threadID,
+                    RequiredForMultiplayer = false,
+                };
+                db.Missions.Add(mission);
+                db.SaveChanges();
+                missionID = mission.MissionID;
+            }
+
+            try
+            {
+                return await body(missionID, name, mutator);
+            }
+            finally
+            {
+                using (var db = new ZkDataContext())
+                {
+                    var mission = db.Missions.FirstOrDefault(x => x.MissionID == missionID);
+                    if (mission != null) db.Missions.Remove(mission);
+                    db.ForumThreadLastReads.RemoveRange(db.ForumThreadLastReads.Where(x => x.ForumThreadID == threadID));
+                    var thread = db.ForumThreads.FirstOrDefault(x => x.ForumThreadID == threadID);
+                    if (thread != null) db.ForumThreads.Remove(thread);
+                    var category = db.ForumCategories.FirstOrDefault(x => x.ForumCategoryID == categoryID);
+                    if (category != null) db.ForumCategories.Remove(category);
+                    db.SaveChanges();
+                }
+            }
+        }
+
+        /// <summary>
+        /// /ContentService, the other .svc replacement - and the one nothing here had ever called.
+        /// /MissionService has had six assertions since it was ported; this had none, although it is
+        /// the endpoint the GAME CLIENT uses to resolve a map or a game before downloading it.
+        ///
+        /// Two defects turned up on the first call, both in linked production code and therefore on
+        /// BOTH stacks - neither is a port regression, and neither is fixed here. They are recorded
+        /// as notes rather than asserted, because pinning a defect as expected behaviour is how it
+        /// stops being one:
+        ///
+        /// 1. GetResourceDataRequest for a name that does not exist answers **HTTP 500 with an empty
+        ///    body**. The handler returns null and CommandJsonSerializer.SerializeToLine(null)
+        ///    dereferences it. A client asking about a map this server has never heard of is the
+        ///    ordinary case, not an exceptional one.
+        /// 2. FindResourceDataRequest's exact-name fast path is dead: it builds a
+        ///    FindResourceDataResponse and never returns it - `new FindResourceDataResponse() {...};`
+        ///    with no `return` - so execution falls through to the search below it, which
+        ///    additionally requires a resource to have a content file with LinkCount > 0. The two
+        ///    paths do not answer the same question, which is why the dead one was written.
+        /// </summary>
+        private static async Task<int> CheckContentService()
+        {
+            Console.WriteLine();
+            Console.WriteLine("/ContentService (the client's resource lookup):");
+
+            var failures = 0;
+            string mapName;
+            int resourceID;
+            using (var db = new ZkDataContext())
+            {
+                var map = db.Resources.OrderBy(x => x.ResourceID).First();
+                mapName = map.InternalName;
+                resourceID = map.ResourceID;
+            }
+
+            using (var client = new HttpClient())
+            {
+                async Task<HttpResponseMessage> Post(string line) =>
+                    await client.PostAsync(Url + "/ContentService",
+                        new StringContent(line, System.Text.Encoding.UTF8, "text/plain"));
+
+                // An empty body is the documented hint, and it is how you find out the protocol.
+                var hint = await Post("");
+                var hintBody = await hint.Content.ReadAsStringAsync();
+                failures += Check(hint.IsSuccessStatusCode && hintBody.Contains("ClassName JsonSerializedClassContent"),
+                    "  an empty request answers with the format hint (" + (int)hint.StatusCode + ")");
+
+                // The real thing: resolve a map by the name a client holds.
+                var hit = await Post("GetResourceDataRequest {\"InternalName\":\"" + mapName + "\"}");
+                var hitBody = await hit.Content.ReadAsStringAsync();
+                failures += Check(hit.IsSuccessStatusCode, "  GetResourceDataRequest answered ("
+                                                           + (int)hit.StatusCode + ", " + hitBody.Length + " bytes)");
+                failures += Check(hitBody.StartsWith("ResourceData "),
+                    "  dispatched by request class, and answered with the matching response");
+                failures += Check(hitBody.Contains("\"InternalName\":\"" + mapName + "\"")
+                                  && hitBody.Contains("\"ResourceID\":" + resourceID),
+                    "  carrying that resource and not an empty envelope");
+                failures += Check(hit.Content.Headers.ContentType?.MediaType == "application/json",
+                    "  as application/json (" + (hit.Content.Headers.ContentType?.MediaType ?? "none") + ")");
+
+                // The search shape. Against this fixture it finds nothing and that is CORRECT - see
+                // the note below - so the assertion is on the envelope, not on the rows.
+                var find = await Post("FindResourceDataRequest {\"Words\":[\"test\"],\"Type\":0}");
+                var findBody = await find.Content.ReadAsStringAsync();
+                failures += Check(find.IsSuccessStatusCode && findBody.StartsWith("FindResourceDataResponse "),
+                    "  FindResourceDataRequest answered with its own response type");
+
+                using (var db = new ZkDataContext())
+                {
+                    var downloadable = db.ResourceContentFiles.Count(x => x.LinkCount > 0);
+                    Console.WriteLine("   note  it returned no rows, and should: the search requires a content file "
+                                      + "with LinkCount > 0 and this fixture has " + downloadable + " of them");
+                }
+
+                // Recorded, not asserted. Fixing it is a production behaviour change and belongs in
+                // its own review, not in a line inside a port branch.
+                var miss = await Post("GetResourceDataRequest {\"InternalName\":\"no_such_map_at_all\"}");
+                Console.WriteLine("   note  a resource that does not exist answers " + (int)miss.StatusCode
+                                  + " with " + (await miss.Content.ReadAsStringAsync()).Length
+                                  + " bytes - the handler returns null and the serializer dereferences it, "
+                                  + "on both stacks");
+            }
+
+            return failures;
+        }
+
+        /// <summary>
+        /// The RSS feed, which is the one place here where the CONTENT TYPE is the thing being
+        /// checked rather than the body.
+        ///
+        /// NewsController.Index sets Response.ContentType = "application/rss+xml" and then returns a
+        /// View. On MVC 5 that sticks. On ASP.NET Core a ViewResult resolves its own content type
+        /// when it executes, and only honours what the action already set because the response's
+        /// value takes precedence over the default - which is a framework detail, not something the
+        /// code here states. Nothing else in this harness would notice it becoming text/html: the
+        /// status is 200 either way, the body is the same bytes, and the only thing that breaks is
+        /// every feed reader subscribed to it.
+        ///
+        /// It also renders News/Index.cshtml and News/NewsDetail.cshtml, which no run reached before
+        /// - the fixture carries no News rows, so the feed's @Model.First() threw and the page 500d.
+        /// </summary>
+        private static async Task<int> CheckTheNewsFeed()
+        {
+            Console.WriteLine();
+            Console.WriteLine("the news feed:");
+
+            return await WithNews(async (newsID, title) =>
+            {
+                var failures = 0;
+                using (var client = new HttpClient())
+                {
+                    var feed = await client.GetAsync(Url + "/News");
+                    var body = await feed.Content.ReadAsStringAsync();
+
+                    failures += Check(feed.IsSuccessStatusCode,
+                        "  /News was served (" + (int)feed.StatusCode + ", " + body.Length + " bytes)");
+
+                    // The assertion this check exists for.
+                    var type = feed.Content.Headers.ContentType?.MediaType;
+                    failures += Check(type == "application/rss+xml",
+                        "  and as application/rss+xml, not a page (" + (type ?? "none") + ")");
+
+                    // ...and that it is really a feed, because a 200 of the wrong thing under the
+                    // right header would pass the line above.
+                    failures += Check(body.TrimStart().StartsWith("<?xml") && body.Contains("<rss"),
+                        "  and the body is an RSS document");
+                    failures += Check(body.Contains(title), "  with the seeded item in it");
+
+                    var detail = await client.GetAsync(Url + "/News/Detail/" + newsID);
+                    var detailHtml = await detail.Content.ReadAsStringAsync();
+                    failures += Check(detail.IsSuccessStatusCode && detailHtml.Contains("</html>"),
+                        "  /News/Detail is a whole page (" + (int)detail.StatusCode + ", "
+                        + detailHtml.Length + " bytes)");
+                    failures += Check(detailHtml.Contains(title), "  and the item reached it");
+                }
+                return failures;
+            });
+        }
+
+        /// <summary>
+        /// Seeds one news item and removes it again. News.ForumThreadID is NOT NULL, so this needs a
+        /// thread, which needs a category - all three are seeded and all three are removed.
+        /// </summary>
+        private static async Task<int> WithNews(Func<int, string, Task<int>> body)
+        {
+            const string title = "Harness News Item";
+            int newsID, threadID, categoryID;
+
+            using (var db = new ZkDataContext())
+            {
+                var author = db.Accounts.OrderBy(a => a.AccountID).First();
+
+                var category = new ForumCategory { Title = "Harness News Category", ForumMode = ForumMode.News };
+                db.ForumCategories.Add(category);
+                db.SaveChanges();
+                categoryID = category.ForumCategoryID;
+
+                var thread = new ForumThread
+                {
+                    Title = title,
+                    Created = DateTime.UtcNow,
+                    LastPost = DateTime.UtcNow,
+                    CreatedAccountID = author.AccountID,
+                    LastPostAccountID = author.AccountID,
+                    ForumCategoryID = categoryID,
+                };
+                db.ForumThreads.Add(thread);
+                db.SaveChanges();
+                threadID = thread.ForumThreadID;
+
+                var news = new News
+                {
+                    // Yesterday: Index filters on Created < UtcNow, so an item stamped "now" can
+                    // lose a race with the clock and leave the feed empty.
+                    Created = DateTime.UtcNow.AddDays(-1),
+                    Title = title,
+                    Text = "Seeded by the harness to render the feed.",
+                    AuthorAccountID = author.AccountID,
+                    HeadlineUntil = DateTime.UtcNow.AddDays(1),
+                    ForumThreadID = threadID,
+                };
+                db.News.Add(news);
+                db.SaveChanges();
+                newsID = news.NewsID;
+            }
+
+            try
+            {
+                return await body(newsID, title);
+            }
+            finally
+            {
+                using (var db = new ZkDataContext())
+                {
+                    var news = db.News.FirstOrDefault(x => x.NewsID == newsID);
+                    if (news != null) db.News.Remove(news);
+                    db.ForumThreadLastReads.RemoveRange(db.ForumThreadLastReads.Where(x => x.ForumThreadID == threadID));
+                    var thread = db.ForumThreads.FirstOrDefault(x => x.ForumThreadID == threadID);
+                    if (thread != null) db.ForumThreads.Remove(thread);
+                    var category = db.ForumCategories.FirstOrDefault(x => x.ForumCategoryID == categoryID);
+                    if (category != null) db.ForumCategories.Remove(category);
+                    db.SaveChanges();
+                }
+            }
+        }
+
+        /// <summary>
+        /// Seeds a forum category, a thread in it and two posts, and removes them again. The
+        /// fixture has no ForumThreads rows, which is why Forum/Thread.cshtml, Forum/PostList.cshtml,
+        /// Shared/DisplayTemplates/ForumPost.cshtml and PostHistory/PostHistoryIndex.cshtml were
+        /// among the views no run here renders.
+        /// </summary>
+        private static async Task<int> WithForumThread(Func<int, int, Task<int>> body)
+        {
+            int categoryID, threadID, postID;
+
+            using (var db = new ZkDataContext())
+            {
+                var category = new ForumCategory { Title = "Harness Category", ForumMode = ForumMode.General };
+                db.ForumCategories.Add(category);
+                db.SaveChanges();
+                categoryID = category.ForumCategoryID;
+
+                var author = db.Accounts.OrderBy(a => a.AccountID).First();
+                var thread = new ForumThread
+                {
+                    Title = "Harness Thread",
+                    Created = DateTime.UtcNow,
+                    LastPost = DateTime.UtcNow,
+                    CreatedAccountID = author.AccountID,
+                    LastPostAccountID = author.AccountID,
+                    ForumCategoryID = categoryID,
+                    PostCount = 2,
+                };
+                db.ForumThreads.Add(thread);
+                db.SaveChanges();
+                threadID = thread.ForumThreadID;
+
+                var first = new ForumPost { AuthorAccountID = author.AccountID, ForumThreadID = threadID, Text = "Harness post body one" };
+                var second = new ForumPost { AuthorAccountID = author.AccountID, ForumThreadID = threadID, Text = "Harness post body two" };
+                db.ForumPosts.Add(first);
+                db.ForumPosts.Add(second);
+                db.SaveChanges();
+                postID = first.ForumPostID;
+            }
+
+            try
+            {
+                return await body(threadID, postID);
+            }
+            finally
+            {
+                using (var db = new ZkDataContext())
+                {
+                    db.ForumThreadLastReads.RemoveRange(db.ForumThreadLastReads.Where(x => x.ForumThreadID == threadID));
+                    db.ForumPosts.RemoveRange(db.ForumPosts.Where(x => x.ForumThreadID == threadID));
+                    var thread = db.ForumThreads.FirstOrDefault(x => x.ForumThreadID == threadID);
+                    if (thread != null) db.ForumThreads.Remove(thread);
+                    var category = db.ForumCategories.FirstOrDefault(x => x.ForumCategoryID == categoryID);
+                    if (category != null) db.ForumCategories.Remove(category);
+                    db.SaveChanges();
+                }
+            }
+        }
+
         private static async Task<int> WithFactionAndClan(Func<int, int, Task<int>> body)
         {
             int factionID, clanID, accountID;
@@ -2140,6 +3099,65 @@ namespace ZeroKWeb.Host
                 var faction = await (await client.GetAsync(Url + "/Factions/Detail/" + factionID)).Content.ReadAsStringAsync();
                 seeded += Check(faction.Contains("Harness Faction"), "and the faction's name is in it");
 
+                // The hover tooltips, which the site fetches by AJAX and no check had ever asked
+                // for. They are partial views returning a fragment, which is the shape that broke
+                // in Autocomplete - so each asserts the content it should carry, not the status.
+                // An empty fragment is a 200, and 200 is what a tooltip that lost its model gives.
+                int accountID;
+                using (var db = new ZkDataContext()) accountID = db.Accounts.OrderBy(a => a.AccountID).First().AccountID;
+
+                foreach (var probe in new[]
+                         {
+                             new { Key = "user$" + accountID, Expect = "player", What = "Home/UserTooltip" },
+                             new { Key = "clan$" + clanID, Expect = "Harness Clan", What = "Clans/Tooltip" },
+                             new { Key = "faction$" + factionID, Expect = "Harness Faction", What = "Factions/FactionTooltip" },
+                         })
+                {
+                    var response = await client.GetAsync(Url + "/Home/GetTooltip?key=" + Uri.EscapeDataString(probe.Key));
+                    var fragment = await response.Content.ReadAsStringAsync();
+                    seeded += Check(response.IsSuccessStatusCode, "tooltip " + probe.Key + " answered ("
+                                                                  + (int)response.StatusCode + ", " + fragment.Length + " bytes)");
+                    seeded += Check(fragment.Contains(probe.Expect),
+                        "and " + probe.What + ".cshtml put something in it");
+                }
+
+                // UserDetail renders Users/UserRoleList.cshtml only for an account that HAS one -
+                // @if (Model.Faction != null || Model.Clan != null) - and this is the one place
+                // where it does, because WithFactionAndClan put both on it. The admin sweep asks
+                // for the same page with neither, and that request walks straight past the partial.
+                // Asserted through the clan link rather than any text of its own, because
+                // UserRoleList renders NOTHING visible for an account with no roles seen by a
+                // visitor who shares neither its clan nor its faction - which is this one. The link
+                // is emitted by the same @if that gates the partial, so it is the evidence that the
+                // gate opened; the first version of this looked for "Harness Clan" in the page and
+                // failed, because the clan is drawn as an icon and never written out.
+                var detail = await (await client.GetAsync(Url + "/Users/Detail/" + accountID)).Content.ReadAsStringAsync();
+                seeded += Check(detail.Contains("/Clans/Detail/" + clanID),
+                    "/Users/Detail took the branch that renders Users/UserRoleList.cshtml");
+
+                return seeded;
+            });
+
+            // Poll/PollView.cshtml, which no run had ever rendered. Two requests, because the
+            // interesting one is the miss: PollController.Index returned a bare null when the poll
+            // was not there, MVC 5 turned that into EmptyResult and answered 200 with nothing, and
+            // ASP.NET Core throws "Cannot return null from an action method" - so the port answered
+            // 500 where the site answered 200. Nothing requested the action, so nothing said so.
+            failures += await WithPoll(async pollID =>
+            {
+                var seeded = 0;
+
+                var hit = await client.GetAsync(Url + "/Poll?pollID=" + pollID);
+                var html = await hit.Content.ReadAsStringAsync();
+                seeded += Check(hit.IsSuccessStatusCode, "/Poll renders a poll that exists ("
+                                                         + (int)hit.StatusCode + ", " + html.Length + " bytes)");
+                seeded += Check(html.Contains("Harness Poll"), "and the question text is in it");
+
+                var miss = await client.GetAsync(Url + "/Poll?pollID=2147483647");
+                seeded += Check((int)miss.StatusCode == 200,
+                    "and a poll that is not there is an empty 200, not a 500 ("
+                    + (int)miss.StatusCode + ") - MVC 5 answers 200 here");
+
                 return seeded;
             });
 
@@ -2264,6 +3282,19 @@ namespace ZeroKWeb.Host
                 failures += Check((int)threw.StatusCode == 500, "a deliberate failure answers 500 (" + (int)threw.StatusCode + ")");
                 failures += Check(captured.ToString().Contains("harness-deliberate-failure"),
                     "and it reached Trace, which is where Admin/TraceLogs reads the site's errors from");
+
+                // ...and did NOT reach the client, which is the other half and the one with teeth.
+                // On MVC 5 that is customErrors mode="RemoteOnly" in Web.config. This host has no
+                // equivalent setting: it logs, rethrows, and lets Kestrel answer - so the only
+                // thing keeping a stack trace off the wire is that nobody has added
+                // UseDeveloperExceptionPage. That is one line away from being untrue, and unlike
+                // the MVC 5 setting it would be untrue in PRODUCTION rather than only locally,
+                // because there is no RemoteOnly to fall back on.
+                var body = await threw.Content.ReadAsStringAsync();
+                failures += Check(!body.Contains("harness-deliberate-failure")
+                                  && !body.Contains("at ZeroKWeb.") && !body.Contains("Exception"),
+                    "and NOT to the client - the response carries no exception text ("
+                    + body.Length + " bytes)");
             }
             finally
             {

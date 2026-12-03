@@ -107,6 +107,68 @@ jobs:
       - name: Check the lobby server's System.Drawing surface
         run: ./tools/check-gdi-surface.py
 
+      # The checks above are only worth their green tick if they are looking at something. Most
+      # of them find their subjects with `git ls-files <pattern>`, and an empty list reports
+      # success - which is exactly what happened to the item guard in tools/build-website.sh when
+      # CI started passing it a project that names no files: 314 items to 0, green, for a commit.
+      # This runs each check with a `git` that returns nothing for ls-files and requires it to
+      # fail. Seconds, no container. A check that does not work that way says so in itself, with
+      # a `blinding-exempt: <why>` line.
+      # The port's asset pipeline, which nothing in CI ran. tools/build-assets.mjs resolves the
+      # bundle list, reads every file in it and hands the concatenation to esbuild, so running it
+      # is what says the bundles can still be built at all: a script that was deleted or renamed
+      # makes readFileSync throw, a jquery-{version}.js with nothing matching it throws by name,
+      # and anything that does not parse fails the transform.
+      #
+      # check-bundles.py cannot answer any of that. It compares the port's list against
+      # BundleConfig.cs and passes when they AGREE - including when they agree on a file that is
+      # not there. All 22 entries resolve today; this is what keeps that true.
+      #
+      # npm ci, not npm install, because package-lock.json is committed. Seconds, and node is on
+      # the runner already.
+      - name: Build the script and style bundles
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+
+      # `return View("Ladders")` is a string, and neither build checks it: a view that is not
+      # there under that name is a 500 the first time the action runs, and 35 of the site's 120
+      # views are rendered by no check here, which is where such a name would sit unnoticed.
+      # Case is the half that only breaks off Windows - LaddersController asked for "Ladders"
+      # against a file called ladders.cshtml, which NTFS does not care about.
+      - name: Check every view a controller names is on disk as written
+        run: ./tools/check-view-names.py
+
+      # Shared/PlasmaShared/SECRETS.md says secrets live in MiscVar and never enter source control.
+      # That was written down and nothing held it - and it has already been broken once and survived
+      # four years, because GlobalConst.CrashReportGithubToken is spelled in two literals rather than
+      # one and GitHub's scanning looks for one. This joins adjacent literals before judging them, so
+      # the trick that worked does not. It does NOT fail on that token: deleting the line is worse
+      # than leaving it, for the reasons SECRETS.md gives, so it is recorded as outstanding and
+      # printed on every run until somebody revokes it at GitHub.
+      - name: Check no new secret is compiled in
+        run: ./tools/check-secrets.py
+
+      # The thirty Html helpers that exist twice. MVC 5 compiles HtmlHelperExtensions.cs and
+      # ASP.NET Core compiles HtmlHelperExtensions.Ported.cs - two copies, because MVC 5 has
+      # HtmlHelper where ASP.NET Core has IHtmlHelper, so the file cannot simply be linked the way
+      # HtmlHelperExtensions.Portable.cs is. They drifted: 4d1be43d1 encoded a map's InternalName
+      # and a wiki page title where they are rendered, and neither fix reached the ported copy, so
+      # the .NET 9 site carried two vulnerabilities the site it replaces had already fixed.
+      - name: Check the ported Html helpers still differ the way they are recorded to
+        run: ./tools/check-ported-helpers.py
+
+      # The eleven views that exist twice. port-views.props compiles the PortedViews/ copy for
+      # .NET 9 and excludes the original, which MVC 5 still serves, so the two drift apart in
+      # silence: view-port-report --check fails when the SET changes and nothing compared the
+      # contents. An edit to the original that was not mirrored into the copy would have left the
+      # live site serving the new markup and the port serving the old, green all the way.
+      - name: Check the diverged views still differ the way they are recorded to
+        run: ./tools/check-diverged-views.py
+
+      - name: Check that the checks fail when they can see nothing
+        run: ./tools/check-the-checks.sh
+
       - name: Check the lobby-server seam
         run: dotnet run --project ZkData.Core -- seam --check
 
